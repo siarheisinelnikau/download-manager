@@ -17,12 +17,12 @@ Independent GPLv3-licensed implementation. No affiliation with Internet Download
 - Use one consistent application icon in the EXE, window, interface and tray, with embedded sizes from 16 to 256 pixels.
 - Choose English, Русский, Français, Deutsch, Español or Italiano in Settings. Language selection previews immediately; Save changes persists it. Queue, history, forms, tray controls, recovery and update actions are localized; raw technical diagnostics stay available.
 - Choose dark or light appearance in Settings. Dark is the default; the saved theme applies to the queue, settings, dialogs and compact popup. English is the complete fallback for older settings.
-- Independently control the branded splash screen for a visible launch or when opening from the tray. The launch splash is enabled by default, and the tray splash is off.
+- Independently control the branded splash screen for a visible launch or when opening from the tray. The launch splash is enabled by default, and the tray splash is off. Click, tap or press a key to skip the opening.
 - Check for stable GitHub releases manually or on startup, with a persistent opt-out. In-app installation verifies SHA-256 and uses the matching Windows executable or Ubuntu package.
 
 ## Use
 
-1. On Windows x64, run `DownloadManager-v0.4.7.exe`. On Ubuntu amd64, install the matching package with `sudo apt install ./DownloadManager-v0.4.7-ubuntu-amd64.deb`, then open **DownloadManager** from the application menu.
+1. On Windows x64, run `DownloadManager-v0.4.8.exe`. On Ubuntu amd64, install the matching package with `sudo apt install ./DownloadManager-v0.4.8-ubuntu-amd64.deb`, then open **DownloadManager** from the application menu.
 2. Select **New download** (Ctrl+N). Paste a URL, select **Browse…** to choose a folder (or enter its path), and choose a filename. Select **Download** or press Enter from a form field. Invalid input stays in the form so you can correct it.
 3. Use **Pause**, **Resume**, or **Retry** on a row. The **•••** menu contains the save location, queue reordering and **Cancel download**. Cancel preserves partial data.
 4. If the server cannot safely resume, choose **••• → Restart from zero…** and confirm removal of that task's partial data. Existing final files remain protected.

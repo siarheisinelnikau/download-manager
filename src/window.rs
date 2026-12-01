@@ -1,4 +1,5 @@
 mod splash;
+mod splash_record;
 
 use crate::instance::Launch;
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
@@ -77,7 +78,7 @@ struct Capture {
     path: PathBuf,
     settings: bool,
     popup: bool,
-    splash: bool,
+    splash: Option<splash::Scene>,
     opened: bool,
     saved: bool,
     ready_frames: usize,
@@ -93,7 +94,7 @@ impl Capture {
             path,
             settings: view == "settings",
             popup: view == "popup",
-            splash: view == "splash",
+            splash: splash::Scene::capture(view),
             opened: false,
             saved: false,
             ready_frames: 0,
@@ -156,6 +157,14 @@ const PHASES: [(&str, u64); 5] = [
     ("restored_settle", 2),
     ("restored_idle", 5),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplashReview {
+    Animate,
+    Skip,
+    Still,
+}
+
 struct Diagnostic {
     new_download: bool,
     navigation: bool,
@@ -163,7 +172,11 @@ struct Diagnostic {
     settings: bool,
     popup: bool,
     tray: bool,
-    splash: bool,
+    splash: Option<SplashReview>,
+    splash_started: Option<Instant>,
+    splash_durations_ms: Vec<f64>,
+    splash_skips: usize,
+    recording: Option<splash_record::Recording>,
     activation: Option<std::process::Child>,
     window_id: Option<WindowId>,
     opened: bool,
@@ -186,7 +199,16 @@ impl Diagnostic {
             settings: view == "settings",
             popup: view == "popup",
             tray: view == "tray",
-            splash: view == "splash",
+            splash: match view {
+                "splash" | "splash-record" => Some(SplashReview::Animate),
+                "splash-skip" => Some(SplashReview::Skip),
+                "splash-still" => Some(SplashReview::Still),
+                _ => None,
+            },
+            splash_started: None,
+            splash_durations_ms: Vec::new(),
+            splash_skips: 0,
+            recording: (view == "splash-record").then(splash_record::Recording::default),
             activation: None,
             window_id: None,
             opened: false,
@@ -238,7 +260,7 @@ impl Diagnostic {
         if self.phase == 2 {
             window.set_visible(false);
         }
-        if self.phase == 3 && !self.tray && !self.splash {
+        if self.phase == 3 && !self.tray && self.splash.is_none() {
             window.set_visible(true);
         }
         self.start(counters);
@@ -267,9 +289,12 @@ impl Diagnostic {
                     && s["counts"]["presents"] == 0
             });
         let report = serde_json::json!({"renderer":RENDERER, "executable":std::env::current_exe()?, "pid":std::process::id(),
-            "settings_page":self.settings,"new_download":self.new_download,"navigation":self.navigation,"popup":self.popup,"tray_lifecycle":self.tray,"splash_lifecycle":self.splash,"complete":self.phase==PHASES.len(),"idle_hidden_render_gate":gate,"samples":self.samples,"repaint_causes":self.repaint_causes,"native_events":self.native_events,
+            "settings_page":self.settings,"new_download":self.new_download,"navigation":self.navigation,"popup":self.popup,"tray_lifecycle":self.tray,"splash_lifecycle":self.splash.is_some(),"splash_durations_ms":self.splash_durations_ms,"splash_skips":self.splash_skips,"complete":self.phase==PHASES.len(),"idle_hidden_render_gate":gate,"samples":self.samples,"repaint_causes":self.repaint_causes,"native_events":self.native_events,
             "limitations":"No keyboard/mouse automation or GPU telemetry. The disposable diagnostic window is not activated and disables its own cursor hit-testing to isolate idle samples from unrelated pointer movement. Normal input behavior is unchanged. Lifecycle transitions are initiated by the application; perceived stutter still needs user confirmation."});
         std::fs::write(&self.path, serde_json::to_vec_pretty(&report)?)?;
+        if let Some(recording) = &self.recording {
+            recording.save(&self.path)?;
+        }
         Ok(())
     }
 }
@@ -318,6 +343,7 @@ struct CpuHost {
     launch_pending: bool,
     activation_pending: bool,
     splash: Option<splash::Splash>,
+    splash_art: Option<egui::TextureHandle>,
     popup: bool,
     settings_compact: bool,
     popup_focused: bool,
@@ -383,6 +409,7 @@ impl CpuHost {
             launch_pending: false,
             activation_pending: false,
             splash: None,
+            splash_art: None,
             popup: false,
             settings_compact: false,
             popup_focused: false,
@@ -599,7 +626,11 @@ impl CpuHost {
             .is_some_and(|tray| tray.animations_enabled());
         #[cfg(not(any(windows, target_os = "linux")))]
         let animated = false;
-        self.splash = Some(splash::Splash::new(animated));
+        let force_still = self
+            .diagnostic
+            .as_ref()
+            .is_some_and(|d| d.splash == Some(SplashReview::Still));
+        self.splash = Some(splash::Splash::new(animated && !force_still));
     }
 
     fn start_tray_splash(&mut self) {
@@ -987,35 +1018,69 @@ impl CpuHost {
             window,
             false,
         );
-        let raw = input.take_egui_input(window);
+        let mut raw = input.take_egui_input(window);
         let mut info = raw
             .viewports
             .get(&egui::ViewportId::ROOT)
             .cloned()
             .unwrap_or_default();
         let mut popup_action = None;
+        if self.splash.is_some() {
+            if let Some(d) = self.diagnostic.as_ref().filter(|d| {
+                d.splash == Some(SplashReview::Skip)
+                    && d.splash_started
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(150))
+            }) {
+                let event = if d.phase == 0 {
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }
+                } else {
+                    egui::Event::PointerButton {
+                        pos: self.ctx.content_rect().center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }
+                };
+                raw.events.push(event);
+            }
+            if raw.events.iter().any(splash::dismisses) {
+                self.splash = None;
+                raw.events.retain(|event| !splash::consumes(event));
+                if let Some(d) = &mut self.diagnostic {
+                    d.splash_skips += 1;
+                }
+            }
+        }
         let splash_frame = self.splash.as_mut().and_then(|splash| splash.frame(start));
         if splash_frame.is_none() {
             self.splash = None;
         }
-        let splash_opacity = if self.capture.as_ref().is_some_and(|capture| capture.splash) {
-            Some(1.)
-        } else {
-            splash_frame.map(|(opacity, _)| opacity)
-        };
+        let scene = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.splash)
+            .or_else(|| splash_frame.map(|(scene, _)| scene));
+        if scene.is_some() && self.splash_art.is_none() {
+            self.splash_art = splash::artwork(&self.ctx);
+        }
         let output = self.ctx.run(raw, |ctx| {
-            if self.popup {
-                popup_action = self.app.as_mut().unwrap().popup(ctx);
-            } else {
-                self.app.as_mut().unwrap().update(ctx);
+            let app = self.app.as_mut().unwrap();
+            if scene.is_none_or(splash::Scene::shows_app) {
+                if self.popup {
+                    popup_action = app.popup(ctx);
+                } else {
+                    app.update(ctx);
+                }
             }
-            if let Some(opacity) = splash_opacity {
-                splash::paint(
-                    ctx,
-                    self.app.as_ref().unwrap().brand_icon(),
-                    self.popup,
-                    opacity,
-                );
+            if let Some(scene) = scene {
+                let hint = app.splash_hint(ctx);
+                splash::paint(ctx, self.splash_art.as_ref(), app.brand_icon(), hint, scene);
             }
         });
         let ui_end = Instant::now();
@@ -1084,10 +1149,28 @@ impl CpuHost {
         self.retained_size = (size.width, size.height);
         buffer.present()?;
         self.counters.presents += 1;
-        if splash_opacity.is_some() {
+        if scene.is_some() {
             self.counters.splash_presents += 1;
         }
         let present_end = Instant::now();
+        if let Some(d) = &mut self.diagnostic
+            && d.splash.is_some()
+        {
+            if let Some(recording) = &mut d.recording {
+                recording.observe(
+                    present_end,
+                    &self.retained,
+                    self.retained_size,
+                    scene.is_some(),
+                );
+            }
+            if scene.is_some() {
+                d.splash_started.get_or_insert(present_end);
+            } else if let Some(opened) = d.splash_started.take() {
+                d.splash_durations_ms
+                    .push((present_end - opened).as_secs_f64() * 1000.);
+            }
+        }
         let mut close_capture = false;
         if let Some(capture) = &mut self.capture {
             if capture.frames.len() < 32 {
@@ -1137,7 +1220,9 @@ impl CpuHost {
             if let Some(when) = Instant::now().checked_add(repaint) {
                 self.schedule(when);
             }
-            if self.app.as_ref().unwrap().transfer_animating() {
+            if scene.is_none_or(splash::Scene::shows_app)
+                && self.app.as_ref().unwrap().transfer_animating()
+            {
                 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
                 self.schedule((start + FRAME_INTERVAL).max(Instant::now()));
             }
@@ -1170,13 +1255,20 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                         .with_decorations(!self.popup)
                         .with_resizable(!self.popup)
                         .with_inner_size(LogicalSize::new(self.size.0, self.size.1))
-                        .with_min_inner_size(if self.popup {
-                            LogicalSize::new(360, 220)
-                        } else if self.settings_compact {
-                            LogicalSize::new(560, 440)
-                        } else {
-                            LogicalSize::new(760, 540)
-                        }),
+                        .with_min_inner_size(
+                            if self.popup
+                                || self
+                                    .capture
+                                    .as_ref()
+                                    .is_some_and(|capture| capture.splash.is_some())
+                            {
+                                LogicalSize::new(360, 220)
+                            } else if self.settings_compact {
+                                LogicalSize::new(560, 440)
+                            } else {
+                                LogicalSize::new(760, 540)
+                            },
+                        ),
                 )?,
             );
             #[cfg(windows)]
@@ -1389,7 +1481,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 .as_mut()
                 .unwrap()
                 .advance(self.counters, self.window.as_ref().unwrap());
-            if old_phase == 2 && self.diagnostic.as_ref().is_some_and(|d| d.splash) {
+            if old_phase == 2 && self.diagnostic.as_ref().is_some_and(|d| d.splash.is_some()) {
                 self.dispatch_tray(event_loop, crate::tray::Command::Queue);
             }
             if self.diagnostic.as_ref().is_some_and(|d| d.navigation) {
@@ -1499,7 +1591,7 @@ fn run_mode(
     host.diagnostic = diagnostic;
     host.launch = launch;
     host.launch_pending =
-        host.capture.is_none() && host.diagnostic.as_ref().is_none_or(|d| d.splash);
+        host.capture.is_none() && host.diagnostic.as_ref().is_none_or(|d| d.splash.is_some());
     host.shown = !host.launch_pending;
     host.popup = host.capture.as_ref().is_some_and(|c| c.popup)
         || host.diagnostic.as_ref().is_some_and(|d| d.popup);

@@ -119,6 +119,12 @@ impl App {
         &self.icon
     }
 
+    pub fn splash_hint(&mut self, ctx: &egui::Context) -> &'static str {
+        let snapshot = self.snapshot();
+        self.sync_theme(ctx, &snapshot);
+        self.applied_language.text("Click or press a key to skip")
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.manager
             .as_ref()
