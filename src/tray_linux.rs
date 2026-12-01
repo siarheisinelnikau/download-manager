@@ -7,7 +7,11 @@ use gtk::{
     prelude::*,
 };
 use std::{
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -247,6 +251,7 @@ enum Update {
 
 pub struct Tray {
     updates: glib::Sender<Update>,
+    animations: Arc<AtomicBool>,
     last_state: Option<MenuState>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -257,6 +262,8 @@ impl Tray {
         #[allow(deprecated)]
         let (updates, receiver) = MainContext::channel(Priority::DEFAULT);
         let bridge_updates = updates.clone();
+        let animations = Arc::new(AtomicBool::new(false));
+        let worker_animations = animations.clone();
         let worker = thread::Builder::new()
             .name("linux-tray".into())
             .spawn(move || {
@@ -273,6 +280,14 @@ impl Tray {
                         return;
                     }
                 };
+                let motion = gtk::Settings::default().map(|settings| {
+                    worker_animations.store(settings.is_gtk_enable_animations(), Ordering::Relaxed);
+                    let signal = settings.connect_gtk_enable_animations_notify(move |settings| {
+                        worker_animations
+                            .store(settings.is_gtk_enable_animations(), Ordering::Relaxed);
+                    });
+                    (settings, signal)
+                });
                 let _gnome = match gnome::Integration::new(send, bridge_updates) {
                     Ok(integration) => Some(integration),
                     Err(error) => {
@@ -297,10 +312,14 @@ impl Tray {
                 if ready.send(Ok(())).is_ok() {
                     gtk::main();
                 }
+                if let Some((settings, signal)) = motion {
+                    settings.disconnect(signal);
+                }
             })?;
         init.recv().context("System tray initialization failed")??;
         Ok(Self {
             updates,
+            animations,
             last_state: None,
             worker: Some(worker),
         })
@@ -315,6 +334,10 @@ impl Tray {
 
     pub fn anchor(&self) -> Option<(f64, f64)> {
         None
+    }
+
+    pub fn animations_enabled(&self) -> bool {
+        self.animations.load(Ordering::Relaxed)
     }
 
     pub fn native_window(&self) -> Option<usize> {

@@ -1,3 +1,13 @@
+# DownloadManager v0.4.7
+
+DownloadManager has a branded opening screen that matches its app icon and saved light or dark theme. Settings lets you control it independently for ordinary launches and for opening DownloadManager from the tray.
+
+- New installations and existing settings show the splash on a visible launch and open directly from the tray. Save changes to keep either preference across restarts. On systems with reduced motion, the splash uses a single still frame.
+- Launch with `--background` to start quietly in the tray. Opening the executable again activates the existing instance. Repeating the background command leaves it in the background.
+- The Windows x64 download is now named `DownloadManager-v0.4.7.exe`. The current updater recognizes the new filename, and the Ubuntu package retains its platform and architecture name.
+
+[Changes since v0.4.6](https://github.com/siarheisinelnikau/download-manager/compare/v0.4.6...v0.4.7)
+
 # DownloadManager v0.4.6
 
 The Ubuntu package includes the DownloadManager Tray companion for GNOME 45–50. With that component and Ubuntu AppIndicators enabled, right-click opens GNOME Shell's own menu and left-click opens the compact download view. GNOME discovers the new component after signing out and back in. Enable DownloadManager Tray once through Extensions or `gnome-extensions enable download-manager@siarheisinelnikau`.

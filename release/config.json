@@ -7,7 +7,7 @@
       "name": "DownloadManager-v{version}-ubuntu-amd64.deb"
     },
     {
-      "name": "DownloadManager-v{version}-windows-amd64.exe"
+      "name": "DownloadManager-v{version}.exe"
     }
   ],
   "notices": true,

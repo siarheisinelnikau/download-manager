@@ -1,3 +1,6 @@
+mod splash;
+
+use crate::instance::Launch;
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use std::{
     fs::File,
@@ -15,6 +18,13 @@ use winit::{
     window::{Window, WindowId},
 };
 
+const SETTINGS_SIZE: (u32, u32) = (620, 670);
+const RENDERER: &str = if cfg!(windows) {
+    "egui CPU rasterizer -> softbuffer Win32 GDI BitBlt"
+} else {
+    "egui CPU rasterizer -> softbuffer X11"
+};
+
 enum UserEvent {
     FolderSelected {
         generation: u64,
@@ -22,6 +32,7 @@ enum UserEvent {
         result: Result<Option<PathBuf>, String>,
     },
     Tray(crate::tray::Command),
+    Activate,
     BackendChanged,
     Repaint {
         when: Instant,
@@ -35,6 +46,7 @@ struct Counters {
     layouts: u64,
     rasters: u64,
     presents: u64,
+    splash_presents: u64,
     native_redraws: u64,
 }
 impl Counters {
@@ -44,6 +56,7 @@ impl Counters {
             layouts: self.layouts - old.layouts,
             rasters: self.rasters - old.rasters,
             presents: self.presents - old.presents,
+            splash_presents: self.splash_presents - old.splash_presents,
             native_redraws: self.native_redraws - old.native_redraws,
         }
     }
@@ -64,6 +77,7 @@ struct Capture {
     path: PathBuf,
     settings: bool,
     popup: bool,
+    splash: bool,
     opened: bool,
     saved: bool,
     ready_frames: usize,
@@ -79,6 +93,7 @@ impl Capture {
             path,
             settings: view == "settings",
             popup: view == "popup",
+            splash: view == "splash",
             opened: false,
             saved: false,
             ready_frames: 0,
@@ -124,7 +139,7 @@ impl Capture {
                 .copied()
                 .unwrap_or_default()
         };
-        let report = serde_json::json!({"renderer":"CPU rasterizer / Win32 GDI", "scope":"Native client area; actual presented pixels", "captured":self.saved,
+        let report = serde_json::json!({"renderer":RENDERER, "scope":"Native client area; actual presented pixels", "captured":self.saved,
             "frame_count":self.frames.len(), "median_total_ms":at(50), "p95_total_ms":at(95), "frames":self.frames,"popup_layout":self.popup_layout});
         std::fs::write(
             self.path.with_extension("metrics.json"),
@@ -148,6 +163,7 @@ struct Diagnostic {
     settings: bool,
     popup: bool,
     tray: bool,
+    splash: bool,
     activation: Option<std::process::Child>,
     window_id: Option<WindowId>,
     opened: bool,
@@ -170,6 +186,7 @@ impl Diagnostic {
             settings: view == "settings",
             popup: view == "popup",
             tray: view == "tray",
+            splash: view == "splash",
             activation: None,
             window_id: None,
             opened: false,
@@ -221,7 +238,7 @@ impl Diagnostic {
         if self.phase == 2 {
             window.set_visible(false);
         }
-        if self.phase == 3 && !self.tray {
+        if self.phase == 3 && !self.tray && !self.splash {
             window.set_visible(true);
         }
         self.start(counters);
@@ -249,13 +266,8 @@ impl Diagnostic {
                     && s["counts"]["rasters"] == 0
                     && s["counts"]["presents"] == 0
             });
-        let renderer = if cfg!(windows) {
-            "egui CPU rasterizer -> softbuffer Win32 GDI BitBlt"
-        } else {
-            "egui CPU rasterizer -> softbuffer X11"
-        };
-        let report = serde_json::json!({"renderer":renderer, "executable":std::env::current_exe()?, "pid":std::process::id(),
-            "settings_page":self.settings,"new_download":self.new_download,"navigation":self.navigation,"popup":self.popup,"tray_lifecycle":self.tray,"complete":self.phase==PHASES.len(),"idle_hidden_render_gate":gate,"samples":self.samples,"repaint_causes":self.repaint_causes,"native_events":self.native_events,
+        let report = serde_json::json!({"renderer":RENDERER, "executable":std::env::current_exe()?, "pid":std::process::id(),
+            "settings_page":self.settings,"new_download":self.new_download,"navigation":self.navigation,"popup":self.popup,"tray_lifecycle":self.tray,"splash_lifecycle":self.splash,"complete":self.phase==PHASES.len(),"idle_hidden_render_gate":gate,"samples":self.samples,"repaint_causes":self.repaint_causes,"native_events":self.native_events,
             "limitations":"No keyboard/mouse automation or GPU telemetry. The disposable diagnostic window is not activated and disables its own cursor hit-testing to isolate idle samples from unrelated pointer movement. Normal input behavior is unchanged. Lifecycle transitions are initiated by the application; perceived stutter still needs user confirmation."});
         std::fs::write(&self.path, serde_json::to_vec_pretty(&report)?)?;
         Ok(())
@@ -302,6 +314,10 @@ struct CpuHost {
     tray: Option<crate::tray::Tray>,
     tray_sender: Arc<dyn Fn(crate::tray::Command) + Send + Sync>,
     instance: Option<crate::instance::Instance>,
+    launch: Launch,
+    launch_pending: bool,
+    activation_pending: bool,
+    splash: Option<splash::Splash>,
     popup: bool,
     settings_compact: bool,
     popup_focused: bool,
@@ -323,6 +339,7 @@ struct CpuHost {
     raster: EguiSoftwareRender,
     deadline: Option<Instant>,
     dirty: bool,
+    shown: bool,
     occluded: bool,
     retained: Vec<u32>,
     retained_size: (u32, u32),
@@ -362,6 +379,10 @@ impl CpuHost {
             tray: None,
             tray_sender,
             instance: None,
+            launch: Launch::Open,
+            launch_pending: false,
+            activation_pending: false,
+            splash: None,
             popup: false,
             settings_compact: false,
             popup_focused: false,
@@ -379,6 +400,7 @@ impl CpuHost {
             raster: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
             deadline: None,
             dirty: true,
+            shown: true,
             occluded: false,
             retained: Vec::new(),
             retained_size: (0, 0),
@@ -392,7 +414,8 @@ impl CpuHost {
         }
     }
     fn hidden(&self) -> bool {
-        self.occluded
+        !self.shown
+            || self.occluded
             || self
                 .window
                 .as_ref()
@@ -458,6 +481,8 @@ impl CpuHost {
         }
     }
     fn hide_to_tray(&mut self) {
+        self.splash = None;
+        self.shown = false;
         if self.popup
             && self
                 .window
@@ -498,7 +523,7 @@ impl CpuHost {
             }
             window.set_maximized(false);
             window.set_min_inner_size(Some(LogicalSize::new(560, 440)));
-            let _ = window.request_inner_size(LogicalSize::new(620, 560));
+            let _ = window.request_inner_size(LogicalSize::new(SETTINGS_SIZE.0, SETTINGS_SIZE.1));
         } else {
             window.set_min_inner_size(Some(LogicalSize::new(760, 540)));
             if let Some((position, size, maximized)) = self.full_geometry.take() {
@@ -517,6 +542,78 @@ impl CpuHost {
     fn restore_full(&mut self) {
         self.restore_with_anchor(None);
     }
+
+    fn finish_launch(&mut self) {
+        let Some(app) = &self.app else {
+            return;
+        };
+        if !self.launch_pending || !(app.ready() || app.startup_failed()) {
+            return;
+        }
+        self.launch_pending = false;
+        let activation = std::mem::take(&mut self.activation_pending);
+        if self.launch == Launch::Open {
+            if app.ready() && app.snapshot().state.settings.splash_on_launch {
+                self.start_splash();
+            }
+            self.restore_full();
+        } else if activation {
+            self.activate();
+        }
+    }
+
+    fn activate(&mut self) {
+        if self.window.is_none() || self.launch_pending {
+            self.activation_pending = true;
+            return;
+        }
+        if self.hidden() {
+            self.splash = None;
+        }
+        self.app.as_mut().unwrap().show_queue();
+        self.restore_full();
+    }
+
+    fn start_splash(&mut self) {
+        #[cfg(windows)]
+        let animated = {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+            };
+            let mut enabled = 0i32;
+            // The read-only system preference takes a pointer to a Win32 BOOL.
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    (&mut enabled as *mut i32).cast(),
+                    0,
+                )
+            };
+            ok != 0 && enabled != 0
+        };
+        #[cfg(target_os = "linux")]
+        let animated = self
+            .tray
+            .as_ref()
+            .is_some_and(|tray| tray.animations_enabled());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let animated = false;
+        self.splash = Some(splash::Splash::new(animated));
+    }
+
+    fn start_tray_splash(&mut self) {
+        if self
+            .app
+            .as_ref()
+            .is_some_and(|app| app.ready() && app.snapshot().state.settings.splash_on_tray_open)
+        {
+            self.start_splash();
+        } else {
+            self.splash = None;
+        }
+    }
+
     fn restore_with_anchor(&mut self, settings_anchor: Option<(f64, f64)>) {
         let Some(window) = self.window.clone() else {
             return;
@@ -553,6 +650,7 @@ impl CpuHost {
         {
             self.place_settings_near(anchor);
         }
+        self.shown = true;
         window.set_visible(true);
         if self.diagnostic.is_none() {
             window.focus_window();
@@ -654,7 +752,7 @@ impl CpuHost {
             self.hide_to_tray();
             return;
         }
-        let Some(window) = &self.window else {
+        let Some(window) = self.window.clone() else {
             return;
         };
         if !self.popup && self.full_geometry.is_none() {
@@ -680,7 +778,7 @@ impl CpuHost {
             window.set_skip_taskbar(true);
         }
         let (width, height) = self.app.as_ref().unwrap().popup_size();
-        let work = Self::popup_work_area(window, anchor);
+        let work = Self::popup_work_area(&window, anchor);
         let scale = window.scale_factor();
         let width = (width as f64)
             .min((work.2 - work.0 - 16.) / scale)
@@ -689,6 +787,8 @@ impl CpuHost {
             .min((work.3 - work.1 - 16.) / scale)
             .max(220.);
         let _ = window.request_inner_size(LogicalSize::new(width, height));
+        self.start_tray_splash();
+        self.shown = true;
         window.set_visible(true);
         self.place_popup();
         if self.diagnostic.is_none() {
@@ -731,6 +831,11 @@ impl CpuHost {
 
     fn dispatch_tray(&mut self, event_loop: &ActiveEventLoop, command: crate::tray::Command) {
         use crate::tray::Command as T;
+        if matches!(command, T::Queue | T::Settings | T::NewDownload)
+            && (self.hidden() || self.popup)
+        {
+            self.start_tray_splash();
+        }
         match command {
             T::Popup { x, y } => self.toggle_popup((x, y)),
             #[cfg(target_os = "linux")]
@@ -889,11 +994,28 @@ impl CpuHost {
             .cloned()
             .unwrap_or_default();
         let mut popup_action = None;
+        let splash_frame = self.splash.as_mut().and_then(|splash| splash.frame(start));
+        if splash_frame.is_none() {
+            self.splash = None;
+        }
+        let splash_opacity = if self.capture.as_ref().is_some_and(|capture| capture.splash) {
+            Some(1.)
+        } else {
+            splash_frame.map(|(opacity, _)| opacity)
+        };
         let output = self.ctx.run(raw, |ctx| {
             if self.popup {
                 popup_action = self.app.as_mut().unwrap().popup(ctx);
             } else {
                 self.app.as_mut().unwrap().update(ctx);
+            }
+            if let Some(opacity) = splash_opacity {
+                splash::paint(
+                    ctx,
+                    self.app.as_ref().unwrap().brand_icon(),
+                    self.popup,
+                    opacity,
+                );
             }
         });
         let ui_end = Instant::now();
@@ -962,6 +1084,9 @@ impl CpuHost {
         self.retained_size = (size.width, size.height);
         buffer.present()?;
         self.counters.presents += 1;
+        if splash_opacity.is_some() {
+            self.counters.splash_presents += 1;
+        }
         let present_end = Instant::now();
         let mut close_capture = false;
         if let Some(capture) = &mut self.capture {
@@ -1006,6 +1131,9 @@ impl CpuHost {
                 event_loop.exit();
             }
         } else {
+            if let Some((_, delay)) = splash_frame {
+                self.schedule(start + delay);
+            }
             if let Some(when) = Instant::now().checked_add(repaint) {
                 self.schedule(when);
             }
@@ -1034,7 +1162,8 @@ impl ApplicationHandler<UserEvent> for CpuHost {
             let window = Arc::new(
                 event_loop.create_window(
                     Window::default_attributes()
-                        .with_active(self.diagnostic.is_none())
+                        .with_active(self.diagnostic.is_none() && self.launch != Launch::Background)
+                        .with_visible(self.shown)
                         .with_title("DownloadManager")
                         .with_theme(Some(winit::window::Theme::Dark))
                         .with_window_icon(Some(icon.clone()))
@@ -1073,6 +1202,10 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 match crate::tray::Tray::new(self.tray_sender.clone()) {
                     Ok(tray) => self.tray = Some(tray),
                     Err(error) => {
+                        if self.launch == Launch::Background {
+                            event_loop.exit();
+                            return Ok(());
+                        }
                         if let Some(d) = &mut self.diagnostic {
                             d.samples.push(serde_json::json!({"state":"tray_unavailable","error":error.to_string()}));
                         }
@@ -1083,8 +1216,11 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                     }
                 }
             }
-            window.request_redraw();
+            if !self.launch_pending {
+                window.request_redraw();
+            }
             self.window = Some(window);
+            self.finish_launch();
             if self.capture.is_none() && self.diagnostic.is_none() {
                 download_manager::updater::cleanup_pending();
             }
@@ -1116,7 +1252,9 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 self.schedule(Instant::now());
             }
             UserEvent::Tray(command) => self.dispatch_tray(event_loop, command),
+            UserEvent::Activate => self.activate(),
             UserEvent::BackendChanged => {
+                self.finish_launch();
                 let snapshot = self.app.as_ref().unwrap().snapshot();
                 if let Some(tray) = &mut self.tray {
                     tray.update(&snapshot);
@@ -1251,6 +1389,9 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 .as_mut()
                 .unwrap()
                 .advance(self.counters, self.window.as_ref().unwrap());
+            if old_phase == 2 && self.diagnostic.as_ref().is_some_and(|d| d.splash) {
+                self.dispatch_tray(event_loop, crate::tray::Command::Queue);
+            }
             if self.diagnostic.as_ref().is_some_and(|d| d.navigation) {
                 let phase = self.diagnostic.as_ref().unwrap().phase;
                 if phase != old_phase {
@@ -1332,29 +1473,34 @@ impl ApplicationHandler<UserEvent> for CpuHost {
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_mode(None, None, None)
+pub fn run(launch: Launch) -> Result<(), Box<dyn std::error::Error>> {
+    run_mode(None, None, None, launch)
 }
 pub fn run_capture(
     view: &str,
     path: PathBuf,
     size: Option<(u32, u32)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_mode(Some(Capture::new(path, view)), None, size)
+    run_mode(Some(Capture::new(path, view)), None, size, Launch::Open)
 }
 pub fn run_diagnostic(view: &str, path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    run_mode(None, Some(Diagnostic::new(path, view)), None)
+    run_mode(None, Some(Diagnostic::new(path, view)), None, Launch::Open)
 }
 fn run_mode(
     capture: Option<Capture>,
     diagnostic: Option<Diagnostic>,
     size: Option<(u32, u32)>,
+    launch: Launch,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut host = CpuHost::new(event_loop.create_proxy());
     host.capture = capture;
     host.diagnostic = diagnostic;
+    host.launch = launch;
+    host.launch_pending =
+        host.capture.is_none() && host.diagnostic.as_ref().is_none_or(|d| d.splash);
+    host.shown = !host.launch_pending;
     host.popup = host.capture.as_ref().is_some_and(|c| c.popup)
         || host.diagnostic.as_ref().is_some_and(|d| d.popup);
     host.settings_compact = host.capture.as_ref().is_some_and(|c| c.settings)
@@ -1362,14 +1508,16 @@ fn run_mode(
     if host.popup {
         host.size = (400, 432);
     } else if host.settings_compact {
-        host.size = (620, 560);
+        host.size = SETTINGS_SIZE;
     }
     if host.capture.is_none() && host.diagnostic.as_ref().is_none_or(|d| d.tray) {
-        let sender = host.tray_sender.clone();
+        let proxy = event_loop.create_proxy();
         match crate::instance::acquire(
             &download_manager::storage::data_directory()?,
-            Arc::new(move || sender(crate::tray::Command::Queue)),
-            false,
+            Arc::new(move || {
+                let _ = proxy.send_event(UserEvent::Activate);
+            }),
+            launch,
         )? {
             crate::instance::Acquisition::Activated => return Ok(()),
             crate::instance::Acquisition::Primary(instance) => host.instance = Some(instance),

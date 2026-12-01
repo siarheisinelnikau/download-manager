@@ -17,17 +17,20 @@ Independent GPLv3-licensed implementation. No affiliation with Internet Download
 - Use one consistent application icon in the EXE, window, interface and tray, with embedded sizes from 16 to 256 pixels.
 - Choose English, Русский, Français, Deutsch, Español or Italiano in Settings. Language selection previews immediately; Save changes persists it. Queue, history, forms, tray controls, recovery and update actions are localized; raw technical diagnostics stay available.
 - Choose dark or light appearance in Settings. Dark is the default; the saved theme applies to the queue, settings, dialogs and compact popup. English is the complete fallback for older settings.
+- Independently control the branded splash screen for a visible launch or when opening from the tray. The launch splash is enabled by default, and the tray splash is off.
 - Check for stable GitHub releases manually or on startup, with a persistent opt-out. In-app installation verifies SHA-256 and uses the matching Windows executable or Ubuntu package.
 
 ## Use
 
-1. On Windows x64, run `DownloadManager-v0.4.6-windows-amd64.exe`. On Ubuntu amd64, install the matching package with `sudo apt install ./DownloadManager-v0.4.6-ubuntu-amd64.deb`, then open **DownloadManager** from the application menu.
+1. On Windows x64, run `DownloadManager-v0.4.7.exe`. On Ubuntu amd64, install the matching package with `sudo apt install ./DownloadManager-v0.4.7-ubuntu-amd64.deb`, then open **DownloadManager** from the application menu.
 2. Select **New download** (Ctrl+N). Paste a URL, select **Browse…** to choose a folder (or enter its path), and choose a filename. Select **Download** or press Enter from a form field. Invalid input stays in the form so you can correct it.
 3. Use **Pause**, **Resume**, or **Retry** on a row. The **•••** menu contains the save location, queue reordering and **Cancel download**. Cancel preserves partial data.
 4. If the server cannot safely resume, choose **••• → Restart from zero…** and confirm removal of that task's partial data. Existing final files remain protected.
-5. Open **Settings** using the gear in the upper right to change download defaults and limits, choose your **Language** by its native name and **Dark** or **Light** from the **Theme** list, disable startup checks or check/install an update. **Browse…** also chooses the default download folder. Language and theme selection preview immediately; **Save changes** keeps it across restarts. The **back arrow** returns to the queue and discards unsaved appearance changes.
+5. Open **Settings** using the gear in the upper right to change download defaults and limits, choose your **Language** by its native name and **Dark** or **Light** from the **Theme** list, choose when to show the splash screen, disable startup checks or check/install an update. **Browse…** also chooses the default download folder. Language and theme selection preview immediately; **Save changes** keeps it across restarts. The **back arrow** returns to the queue and discards unsaved appearance changes.
 
 By default, closing the window keeps downloads running in the tray. On Ubuntu with an X11 tray host, left-click the icon to open the compact list near the pointer and right-click it for the menu. Ubuntu GNOME can host these icons through the AppIndicator extension. On desktops with only AppIndicator menus, select **Quick download view** for the compact list or **Show downloads** for the full window. On Windows, single-click the tray icon to show or hide a compact list of up to four unfinished downloads. **Open downloads** opens the full queue. Double-click opens the queue directly. Right-click opens **New download**, **Pause all**, **Resume paused**, **Settings** and **Quit DownloadManager**. The **×** button, Escape or clicking outside dismisses the popup. Settings and Quit are available from the tray context menu; the popup keeps only quick download actions. Disable **Keep running when closed** in Settings to exit on close instead. If the desktop tray is unavailable, closing exits the application.
+
+`--background` starts DownloadManager quietly when a desktop tray is available. If DownloadManager is already running, this option leaves its window state alone. A regular second launch opens the existing window.
 
 **Quit DownloadManager** requests checkpoints and waits for active workers to stop. A pending network read/request can delay exit until its timeout. A state-write error restores the window and displays a recovery message.
 
@@ -56,7 +59,7 @@ The shared [rust-auto-updator 0.4.1](https://github.com/siarheisinelnikau/rust-a
 - **Windows** uses a portable EXE in a writable folder. The helper replaces the executable at its existing path, keeps a backup during replacement and restarts the application.
 - **Ubuntu** uses an installed `.deb` with the package name `download-manager`. In-app installation verifies the package name, version and architecture, then runs apt through the desktop polkit prompt on a background worker. After installation, the helper restarts the application as the current user.
 
-The release follows [Space Sniffer's asset naming](https://github.com/siarheisinelnikau/space-sniffer/blob/main/CONTRIBUTING.md#releases). Use tag `vVERSION` and publish `DownloadManager-vVERSION-windows-amd64.exe` and `DownloadManager-vVERSION-ubuntu-amd64.deb` with their GitHub SHA-256 digests. The release also includes notices and a combined `SHA256SUMS.txt`. The publication job requires a main-branch commit with the exact subject `Release DownloadManager vVERSION` and successful Windows and Ubuntu checks. The Windows v0.3.0 updater expects its historical filename, so users on that version must replace their portable executable manually once.
+Releases use tag `vVERSION` and include `DownloadManager-vVERSION.exe` for Windows x64 and `DownloadManager-vVERSION-ubuntu-amd64.deb` for Ubuntu, with GitHub SHA-256 digests, notices and a combined `SHA256SUMS.txt`. The [Release from GitHub workflow](release/README.md) runs the Windows and Ubuntu checks before publication.
 
 ## Build and checks
 
@@ -90,7 +93,7 @@ The Ubuntu window below shows a live 32-connection loopback transfer.
 
 ![Compact tray window during a live Ubuntu download](docs/screenshots/ubuntu-tray-popup.png)
 
-These historical Windows screenshots were captured from the packaged Windows application before the speed graph and parallel controls were added. The queue and new-download views are 960×680 logical pixels, settings are 620×560, and the populated popup is 400×372. The empty popup is 400×256, including its full footer and bottom inset. The queue/history use synthetic paused/error/completed fixtures; no Internet transfer is implied. The isolated settings fixture disables startup checking; new installations enable it by default.
+The Windows settings screenshots come from the packaged v0.4.7 application. They show both splash preferences in the 620×670 logical-pixel window. The other Windows screenshots show the earlier interface before the speed graph and parallel controls. The queue and new-download views are 960×680 logical pixels, the populated popup is 400×372, and the empty popup is 400×256. The queue/history use synthetic paused/error/completed fixtures; no Internet transfer is implied. The isolated settings fixture disables startup checking; new installations enable it by default.
 
 The interface uses a restrained charcoal or light-gray palette, one blue accent, the Windows Segoe UI typeface when installed, and shared spacing and control styles. File rows keep their status and primary action together; errors show a reason and expandable recovery options. Settings use three compact groups with adjacent language and theme controls. Completed files have an explicit Open folder action; downloads are never executed.
 
@@ -100,7 +103,7 @@ Dark is used for new installations and existing settings without a theme prefere
 
 ![New download with a manual folder field and Browse action](docs/screenshots/new-download.png)
 
-![Dark settings with theme selection, download defaults and update checking](docs/screenshots/settings.png)
+![Dark settings with the launch splash enabled and the tray splash disabled](docs/screenshots/settings.png)
 
 ![Compact download popup with resume, retry and full queue actions](docs/screenshots/tray-popup.png)
 
@@ -122,7 +125,7 @@ Dark is used for new installations and existing settings without a theme prefere
 
 ![Light new-download form with the same Browse action](docs/screenshots/new-download-light.png)
 
-![Light settings with the saved light theme selected](docs/screenshots/settings-light.png)
+![Light settings with the launch splash disabled and the tray splash enabled](docs/screenshots/settings-light.png)
 
 ![Light compact download popup](docs/screenshots/tray-popup-light.png)
 
@@ -139,7 +142,7 @@ Dark is used for new installations and existing settings without a theme prefere
 
 ![Russian queue and recovery message in the dark theme](docs/screenshots/main-window-ru.png)
 
-![German language and theme controls at the minimum settings size](docs/screenshots/settings-de-light.png)
+![German settings with the light theme and localized splash controls](docs/screenshots/settings-de-light.png)
 
 ![French new-download form in the light theme](docs/screenshots/new-download-fr-light.png)
 
@@ -151,7 +154,7 @@ Dark is used for new installations and existing settings without a theme prefere
 
 ![Application icon used by the EXE, window and tray](docs/screenshots/application-icon.png)
 
-The empty queue and the minimum 560×440 settings layout were also reviewed. The default settings height is 560 pixels so Language, Theme and startup-update controls fit together. Settings opened from the tray appear beside its icon on the same monitor. Settings resize to a compact window; returning to Downloads restores the queue geometry. Settings scroll at compact sizes while keeping Save changes visible. The save action stays visible while smaller settings windows scroll.
+The empty queue and the minimum 560×440 settings layout were also reviewed. The default settings height is 670 pixels so Appearance & behavior and Updates fit together. Settings opened from the tray appear beside its icon on the same monitor. Settings resize to a compact window; returning to Downloads restores the queue geometry. Settings scroll at compact sizes while keeping Save changes visible. The save action stays visible while smaller settings windows scroll.
 
 ```powershell
 ./scripts/review-ui.ps1            # Bounded native render-save-exit captures

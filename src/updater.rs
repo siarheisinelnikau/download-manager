@@ -222,6 +222,16 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        if cfg!(windows) {
+            let name = "DownloadManager-v99.0.0.exe";
+            release["assets"][0]["name"] = name.into();
+            release["assets"][0]["browser_download_url"] =
+                format!("{url}/releases/download/v99.0.0/{name}").into();
+            let parsed = rust_auto_updator::parse_release(&release.to_string(), &config)
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.executable_name(), name);
+        }
         release["assets"][0]["name"] =
             format!("OtherProduct-v99.0.0-{platform}-{arch}.{extension}").into();
         assert!(rust_auto_updator::parse_release(&release.to_string(), &config).is_err());

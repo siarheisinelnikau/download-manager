@@ -59,6 +59,8 @@ pub struct Settings {
     pub startup_update_check: bool,
     pub default_directory: PathBuf,
     pub close_to_tray: bool,
+    pub splash_on_launch: bool,
+    pub splash_on_tray_open: bool,
     pub theme: Theme,
 }
 
@@ -73,6 +75,8 @@ impl Default for Settings {
             bandwidth_kib: 0,
             startup_update_check: true,
             close_to_tray: true,
+            splash_on_launch: true,
+            splash_on_tray_open: false,
             theme: Theme::Dark,
             default_directory: home
                 .map(PathBuf::from)

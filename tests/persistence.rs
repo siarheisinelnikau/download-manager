@@ -53,11 +53,17 @@ fn state_survives_atomic_replacement_and_restarts_paused() {
 }
 
 #[test]
-fn existing_settings_without_a_theme_use_dark_and_keep_other_preferences() {
+fn existing_settings_pick_up_appearance_defaults_and_keep_other_preferences() {
     let dir = support::fixture_dir();
     let mut value = serde_json::to_value(State::default()).unwrap();
     let settings = value["settings"].as_object_mut().unwrap();
-    for field in ["theme", "parallel_downloads", "connections_per_download"] {
+    for field in [
+        "theme",
+        "parallel_downloads",
+        "connections_per_download",
+        "splash_on_launch",
+        "splash_on_tray_open",
+    ] {
         settings.remove(field);
     }
     value["settings"]["bandwidth_kib"] = 512.into();
@@ -69,6 +75,23 @@ fn existing_settings_without_a_theme_use_dark_and_keep_other_preferences() {
     assert_eq!(state.settings.connections_per_download, 32);
     assert_eq!(state.settings.bandwidth_kib, 512);
     assert!(!state.settings.startup_update_check);
+    assert!(state.settings.splash_on_launch);
+    assert!(!state.settings.splash_on_tray_open);
+}
+
+#[test]
+fn each_splash_preference_survives_saving_without_changing_the_other() {
+    let dir = support::fixture_dir();
+    let state_path = dir.path().join("state.json");
+    let mut state = State::default();
+    for (launch, tray) in [(true, true), (false, true), (false, false), (true, false)] {
+        state.settings.splash_on_launch = launch;
+        state.settings.splash_on_tray_open = tray;
+        storage::atomic_json(&state_path, &state).unwrap();
+        let reopened = storage::load_state(dir.path()).unwrap();
+        assert_eq!(reopened.settings.splash_on_launch, launch);
+        assert_eq!(reopened.settings.splash_on_tray_open, tray);
+    }
 }
 
 #[test]

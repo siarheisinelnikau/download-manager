@@ -27,7 +27,7 @@ module.exports = async ({ github, context, core }) => {
   let requiredAssets;
   if (release.kind === 'desktop') {
     requiredAssets = [
-      `DownloadManager-v${release.version}-windows-amd64.exe`,
+      `DownloadManager-v${release.version}.exe`,
       `DownloadManager-v${release.version}-ubuntu-amd64.deb`,
       `DownloadManager-v${release.version}-notices.zip`,
     ];

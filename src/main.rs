@@ -45,12 +45,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.len() != 3 {
             return Err("Expected update cleanup directory".into());
         }
-        return window::run();
+        return window::run(instance::Launch::Open);
     }
     if args.get(1).is_some_and(|a| a == "--capture-ui") {
         if !matches!(args.len(), 4 | 6) {
             return Err(
-                "Usage: --capture-ui main|completed|settings|popup|new OUTPUT.png [WIDTH HEIGHT] (requires DOWNLOAD_MANAGER_DATA_DIR)"
+                "Usage: --capture-ui main|completed|settings|popup|new|splash OUTPUT.png [WIDTH HEIGHT] (requires DOWNLOAD_MANAGER_DATA_DIR)"
                     .into(),
             );
         }
@@ -60,8 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         let view = args[2].to_str().ok_or("Invalid capture view")?;
-        if !matches!(view, "main" | "completed" | "settings" | "popup" | "new") {
-            return Err("Capture view must be main, completed, settings, popup or new".into());
+        if !matches!(
+            view,
+            "main" | "completed" | "settings" | "popup" | "new" | "splash"
+        ) {
+            return Err(
+                "Capture view must be main, completed, settings, popup, new or splash".into(),
+            );
         }
         let size = if args.len() == 6 {
             let width: u32 = args[4].to_str().ok_or("Invalid width")?.parse()?;
@@ -82,15 +87,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.get(1).is_some_and(|a| a == "--diagnose-ui") {
         if args.len() != 4 || std::env::var_os("DOWNLOAD_MANAGER_DATA_DIR").is_none() {
-            return Err("Usage: --diagnose-ui main|settings|popup|new|navigation|tray OUTPUT.json (requires DOWNLOAD_MANAGER_DATA_DIR)".into());
+            return Err("Usage: --diagnose-ui main|settings|popup|new|navigation|tray|splash OUTPUT.json (requires DOWNLOAD_MANAGER_DATA_DIR)".into());
         }
         let view = args[2].to_str().ok_or("Invalid diagnostic view")?;
         if !matches!(
             view,
-            "main" | "settings" | "popup" | "new" | "navigation" | "tray"
+            "main" | "settings" | "popup" | "new" | "navigation" | "tray" | "splash"
         ) {
             return Err(
-                "Diagnostic view must be main, settings, popup, new, navigation or tray".into(),
+                "Diagnostic view must be main, settings, popup, new, navigation, tray or splash"
+                    .into(),
             );
         }
         return window::run_diagnostic(view, std::path::PathBuf::from(&args[3]));
@@ -99,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = instance::acquire(
             &download_manager::storage::data_directory()?,
             std::sync::Arc::new(|| {}),
-            true,
+            instance::Launch::ActivateOnly,
         )?;
         return Ok(());
     }
@@ -115,8 +121,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if args.len() == 2 && args[1] == "--background" {
+        return window::run(instance::Launch::Background);
+    }
     if args.len() > 1 {
         return Err("Unknown command-line option".into());
     }
-    window::run()
+    window::run(instance::Launch::Open)
 }

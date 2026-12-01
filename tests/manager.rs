@@ -64,6 +64,8 @@ fn coordinator_persists_settings_rejects_second_instance_and_shuts_down() {
         concurrency: 3,
         bandwidth_kib: 50,
         startup_update_check: false,
+        splash_on_launch: false,
+        splash_on_tray_open: true,
         ..Default::default()
     };
     manager.send(Command::Settings(settings)).unwrap();
@@ -73,6 +75,8 @@ fn coordinator_persists_settings_rejects_second_instance_and_shuts_down() {
     let state = storage::load_state(&path).unwrap();
     assert_eq!(state.settings.concurrency, 3);
     assert!(!state.settings.startup_update_check);
+    assert!(!state.settings.splash_on_launch);
+    assert!(state.settings.splash_on_tray_open);
 }
 
 #[test]
