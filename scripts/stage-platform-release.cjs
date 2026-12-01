@@ -19,7 +19,7 @@ const ubuntu = path.join('.release-input', `${product}-ubuntu-amd64`);
 const exe = `${prefix}.exe`;
 const deb = `${prefix}-ubuntu-amd64.deb`;
 const notices = `${prefix}-notices.zip`;
-const notes = 'docs/RELEASE_NOTES.md';
+const notes = path.join('release', 'notes', `${version}.md`);
 
 function sha256(data) {
   return createHash('sha256').update(data).digest('hex');
