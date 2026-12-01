@@ -206,7 +206,7 @@ pub(super) fn paint(
     if scene.shows_app() {
         painter.line_segment(
             [pos2(cut + 0.5, rect.top()), pos2(cut + 0.5, rect.bottom())],
-            Stroke::new(1.0, BLUE.gamma_multiply(0.45 * (1. - cover))),
+            Stroke::new(1.0_f32, BLUE.gamma_multiply(0.45 * (1. - cover))),
         );
     }
 }
@@ -238,7 +238,7 @@ fn packets(painter: &Painter, start: f32, target: Pos2, scale: f32, progress: f3
         let rail = OUTLINE.gamma_multiply(0.60);
         let start_point = pos2(start, y);
         let end_point = pos2(end, y);
-        painter.line_segment([start_point, end_point], Stroke::new(1., rail));
+        painter.line_segment([start_point, end_point], Stroke::new(1.0_f32, rail));
         let flight = segment(progress, offset, 0.53 + offset);
         let head = egui::lerp(start..=end, ease(flight));
         let glow = 1. - ease(segment(flight, 0.81, 1.));
@@ -273,7 +273,10 @@ fn destination(
     painter.rect_stroke(
         halo,
         CornerRadius::same(18),
-        Stroke::new(1., BLUE.gamma_multiply(delivery * (0.32 - 0.23 * settle))),
+        Stroke::new(
+            1.0_f32,
+            BLUE.gamma_multiply(delivery * (0.32 - 0.23 * settle)),
+        ),
         StrokeKind::Inside,
     );
     painter.rect_filled(
@@ -282,7 +285,7 @@ fn destination(
         Color32::from_black_alpha(65),
     );
     painter.rect_filled(card, 15, fill);
-    painter.rect_stroke(card, 15, Stroke::new(1.25, border), StrokeKind::Inside);
+    painter.rect_stroke(card, 15, Stroke::new(1.25_f32, border), StrokeKind::Inside);
 
     let file = [
         at(-36., -63.),
