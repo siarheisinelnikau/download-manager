@@ -54,6 +54,33 @@ jobs:
           xvfb-run -a timeout 10s /usr/bin/download-manager \
             --capture-ui settings "$DOWNLOAD_MANAGER_DATA_DIR/settings.png"
           test -s "$DOWNLOAD_MANAGER_DATA_DIR/settings.png"
+      - name: Check opening and shortcut activation without a tray host
+        run: |
+          for motion in true false; do
+            export DOWNLOAD_MANAGER_DATA_DIR="$PWD/.local/go-through-queue/$motion"
+            export XDG_CONFIG_HOME="$DOWNLOAD_MANAGER_DATA_DIR/config"
+            mkdir -p "$XDG_CONFIG_HOME/gtk-3.0"
+            printf '[Settings]\ngtk-enable-animations=%s\n' "$motion" > "$XDG_CONFIG_HOME/gtk-3.0/settings.ini"
+            printf '%s\n' '{"schema":1,"next_id":1,"settings":{"startup_update_check":false,"splash_on_launch":true,"splash_on_tray_open":false},"downloads":[]}' > "$DOWNLOAD_MANAGER_DATA_DIR/state.json"
+            xvfb-run -a dbus-run-session -- timeout 35s /usr/bin/download-manager \
+              --diagnose-ui splash-shortcut "$DOWNLOAD_MANAGER_DATA_DIR/review.json"
+            python3 - "$DOWNLOAD_MANAGER_DATA_DIR/review.json" "$motion" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as file:
+              report = json.load(file)
+          assert report["complete"], report
+          assert report["opening_callback"] == "single-instance IPC", report
+          assert report["repeated_visible_callback"], report
+          assert any(sample["state"] == "tray_unavailable" for sample in report["samples"]), report
+          assert any(sample["state"] == "shortcut_exit" and sample["code"] == 0 for sample in report["samples"]), report
+          durations = report["splash_durations_ms"]
+          assert len(durations) == 2, report
+          if sys.argv[2] == "true":
+              assert all(1600 <= duration <= 2200 for duration in durations), report
+          else:
+              assert all(duration < 180 for duration in durations), report
+          PY
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: DownloadManager-ubuntu-amd64

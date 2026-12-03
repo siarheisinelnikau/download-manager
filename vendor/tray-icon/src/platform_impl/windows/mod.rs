@@ -58,6 +58,7 @@ struct TrayUserData {
     icon: Option<Icon>,
     tooltip: Option<String>,
     entered: bool,
+    review_only: bool,
     last_position: Option<PhysicalPosition<f64>>,
     menu_on_left_click: bool,
 }
@@ -66,10 +67,19 @@ pub struct TrayIcon {
     hwnd: HWND,
     menu: Option<Box<dyn menu::ContextMenu>>,
     internal_id: u32,
+    review_only: bool,
 }
 
 impl TrayIcon {
     pub fn new(id: TrayIconId, attrs: TrayIconAttributes) -> crate::Result<Self> {
+        Self::create(id, attrs, false)
+    }
+
+    pub fn new_for_review(id: TrayIconId, attrs: TrayIconAttributes) -> crate::Result<Self> {
+        Self::create(id, attrs, true)
+    }
+
+    fn create(id: TrayIconId, attrs: TrayIconAttributes, review_only: bool) -> crate::Result<Self> {
         let internal_id = COUNTER.next();
 
         let class_name = util::encode_wide("tray_icon_app");
@@ -93,6 +103,7 @@ impl TrayIcon {
                 icon: attrs.icon.clone(),
                 tooltip: attrs.tooltip.clone(),
                 entered: false,
+                review_only,
                 last_position: None,
                 menu_on_left_click: attrs.menu_on_left_click,
             };
@@ -128,7 +139,7 @@ impl TrayIcon {
 
             let hicon = attrs.icon.as_ref().map(|i| i.inner.as_raw_handle());
 
-            if !register_tray_icon(hwnd, internal_id, &hicon, &attrs.tooltip) {
+            if !review_only && !register_tray_icon(hwnd, internal_id, &hicon, &attrs.tooltip) {
                 // A tray controller must not hide the only usable window after failed registration.
                 let error = std::io::Error::last_os_error();
                 DestroyWindow(hwnd);
@@ -143,6 +154,7 @@ impl TrayIcon {
                 hwnd,
                 internal_id,
                 menu: attrs.menu,
+                review_only,
             })
         }
     }
@@ -266,6 +278,36 @@ impl TrayIcon {
         get_tray_rect(self.internal_id, self.hwnd).map(Into::into)
     }
 
+    pub fn review_click(&self, double: bool) {
+        let button = if double {
+            WM_LBUTTONDBLCLK
+        } else {
+            WM_LBUTTONUP
+        };
+        // This is the window that registered WM_USER_TRAYICON with the shell.
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_USER_TRAYICON,
+                self.internal_id as usize,
+                button as LPARAM,
+            );
+        }
+    }
+
+    pub fn review_menu_selection(&self, position: i32) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemID, WM_COMMAND};
+
+        let Some(menu) = &self.menu else { return false };
+        // The menu and its attached subclass belong to this tray icon on this thread.
+        let id = unsafe { GetMenuItemID(menu.hpopupmenu() as HMENU, position) };
+        if id == u32::MAX {
+            return false;
+        }
+        unsafe { SendMessageW(self.hwnd, WM_COMMAND, id as usize, 0) };
+        true
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
@@ -274,7 +316,9 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         unsafe {
-            remove_tray_icon(self.hwnd, self.internal_id);
+            if !self.review_only {
+                remove_tray_icon(self.hwnd, self.internal_id);
+            }
 
             if let Some(menu) = &self.menu {
                 menu.detach_menu_subclass_from_hwnd(self.hwnd as _);
@@ -339,7 +383,7 @@ unsafe extern "system" fn tray_proc(
             let tooltip = Box::from_raw(wparam as *mut Option<String>);
             userdata.tooltip = *tooltip;
         }
-        _ if msg == *S_U_TASKBAR_RESTART => {
+        _ if msg == *S_U_TASKBAR_RESTART && !userdata.review_only => {
             register_tray_icon(
                 userdata.hwnd,
                 userdata.internal_id,
@@ -367,7 +411,7 @@ unsafe extern "system" fn tray_proc(
             ) =>
         {
             let mut cursor = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut cursor as _) == 0 {
+            if GetCursorPos(&mut cursor as _) == 0 && !userdata.review_only {
                 return 0;
             }
 
@@ -376,6 +420,9 @@ unsafe extern "system" fn tray_proc(
 
             let rect = match get_tray_rect(userdata.internal_id, hwnd) {
                 Some(rect) => Rect::from(rect),
+                None if userdata.review_only => Rect::from(RECT {
+                    left: cursor.x, top: cursor.y, right: cursor.x + 16, bottom: cursor.y + 16,
+                }),
                 None => return 0,
             };
 

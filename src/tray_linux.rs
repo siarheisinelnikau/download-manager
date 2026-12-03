@@ -1,4 +1,4 @@
-use super::{Command, MenuState, NativeTray, menu_state};
+use super::{Command, MenuState, NativeTray, ReviewAction, menu_state};
 use anyhow::{Context, Result, ensure};
 use download_manager::manager::Snapshot;
 use gtk::{
@@ -47,6 +47,28 @@ impl Icon {
             send,
             gnome_bridge: false,
         })
+    }
+
+    fn review_opening(&self, action: ReviewAction) {
+        use tray_icon::menu::ContextMenu;
+
+        let index = match action {
+            ReviewAction::Icon => {
+                if let Some(icon) = &self.xembed {
+                    icon.emit_by_name::<()>("activate", &[]);
+                }
+                return;
+            }
+            ReviewAction::Open => 1,
+            ReviewAction::NewDownload => 2,
+            ReviewAction::Settings => 6,
+        };
+        let menu = self.menu.gtk_context_menu();
+        if let Some(item) = menu.children().get(index)
+            && let Some(item) = item.downcast_ref::<gtk::MenuItem>()
+        {
+            item.emit_by_name::<()>("activate", &[]);
+        }
     }
 
     fn try_xembed(
@@ -246,18 +268,21 @@ fn wait_for_embedding(icon: &glib::Object) -> bool {
 enum Update {
     State(MenuState),
     GnomeBridge(bool),
+    Review(ReviewAction),
     Stop,
 }
 
 pub struct Tray {
     updates: glib::Sender<Update>,
     animations: Arc<AtomicBool>,
+    available: bool,
+    error: Option<anyhow::Error>,
     last_state: Option<MenuState>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Tray {
-    pub fn new(send: Arc<dyn Fn(Command) + Send + Sync>) -> Result<Self> {
+    pub fn new(send: Arc<dyn Fn(Command) + Send + Sync>, register: bool) -> Result<Self> {
         let (ready, init) = mpsc::sync_channel(1);
         #[allow(deprecated)]
         let (updates, receiver) = MainContext::channel(Priority::DEFAULT);
@@ -270,16 +295,10 @@ impl Tray {
                 // The app window already uses X11 or XWayland. GtkStatusIcon needs
                 // GDK's X11 backend to dock with an XEmbed tray host.
                 gdk::set_allowed_backends("x11,*");
-                let tray = gtk::init()
-                    .context("Cannot start GTK for the system tray")
-                    .and_then(|()| NativeTray::new(Arc::clone(&send)));
-                let mut tray = match tray {
-                    Ok(tray) => tray,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                };
+                if let Err(error) = gtk::init().context("Cannot start GTK for the desktop") {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
                 let motion = gtk::Settings::default().map(|settings| {
                     worker_animations.store(settings.is_gtk_enable_animations(), Ordering::Relaxed);
                     let signal = settings.connect_gtk_enable_animations_notify(move |settings| {
@@ -288,20 +307,39 @@ impl Tray {
                     });
                     (settings, signal)
                 });
-                let _gnome = match gnome::Integration::new(send, bridge_updates) {
-                    Ok(integration) => Some(integration),
-                    Err(error) => {
-                        eprintln!("GNOME tray integration is unavailable: {error:#}");
-                        None
-                    }
+                // GTK settings belong to the desktop even when no shell or panel
+                // accepts a tray icon.
+                let (mut tray, error) = match register.then(|| NativeTray::new(Arc::clone(&send))) {
+                    Some(Ok(tray)) => (Some(tray), None),
+                    Some(Err(error)) => (None, Some(error)),
+                    None => (None, None),
                 };
+                let available = tray.is_some();
+                let _gnome =
+                    available.then(|| match gnome::Integration::new(send, bridge_updates) {
+                        Ok(integration) => Some(integration),
+                        Err(error) => {
+                            eprintln!("GNOME tray integration is unavailable: {error:#}");
+                            None
+                        }
+                    });
                 let _source = receiver.attach(None, move |update| match update {
                     Update::State((language, enabled)) => {
-                        tray.update_menu(language, enabled);
+                        if let Some(tray) = &mut tray {
+                            tray.update_menu(language, enabled);
+                        }
                         ControlFlow::Continue
                     }
                     Update::GnomeBridge(enabled) => {
-                        tray._icon.set_gnome_bridge(enabled);
+                        if let Some(tray) = &mut tray {
+                            tray._icon.set_gnome_bridge(enabled);
+                        }
+                        ControlFlow::Continue
+                    }
+                    Update::Review(action) => {
+                        if let Some(tray) = &tray {
+                            tray._icon.review_opening(action);
+                        }
                         ControlFlow::Continue
                     }
                     Update::Stop => {
@@ -309,17 +347,19 @@ impl Tray {
                         ControlFlow::Break
                     }
                 });
-                if ready.send(Ok(())).is_ok() {
+                if ready.send(Ok((available, error))).is_ok() {
                     gtk::main();
                 }
                 if let Some((settings, signal)) = motion {
                     settings.disconnect(signal);
                 }
             })?;
-        init.recv().context("System tray initialization failed")??;
+        let (available, error) = init.recv().context("GTK desktop initialization failed")??;
         Ok(Self {
             updates,
             animations,
+            available,
+            error,
             last_state: None,
             worker: Some(worker),
         })
@@ -327,13 +367,28 @@ impl Tray {
 
     pub fn update(&mut self, snapshot: &Snapshot) {
         let state = menu_state(snapshot);
-        if self.last_state != Some(state) && self.updates.send(Update::State(state)).is_ok() {
+        if self.available
+            && self.last_state != Some(state)
+            && self.updates.send(Update::State(state)).is_ok()
+        {
             self.last_state = Some(state);
         }
     }
 
     pub fn anchor(&self) -> Option<(f64, f64)> {
         None
+    }
+
+    pub fn review_opening(&self, action: ReviewAction) -> bool {
+        self.available && self.updates.send(Update::Review(action)).is_ok()
+    }
+
+    pub fn available(&self) -> bool {
+        self.available
+    }
+
+    pub fn error(&self) -> Option<&anyhow::Error> {
+        self.error.as_ref()
     }
 
     pub fn animations_enabled(&self) -> bool {

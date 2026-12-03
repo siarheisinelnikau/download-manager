@@ -96,22 +96,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.get(1).is_some_and(|a| a == "--diagnose-ui") {
         if args.len() != 4 || std::env::var_os("DOWNLOAD_MANAGER_DATA_DIR").is_none() {
-            return Err("Usage: --diagnose-ui main|settings|popup|new|navigation|tray|splash|splash-skip|splash-still|splash-record OUTPUT.json (requires DOWNLOAD_MANAGER_DATA_DIR)".into());
+            return Err("Usage: --diagnose-ui main|settings|popup|new|navigation|tray|splash* OUTPUT.json (requires DOWNLOAD_MANAGER_DATA_DIR)".into());
         }
         let view = args[2].to_str().ok_or("Invalid diagnostic view")?;
-        if !matches!(
-            view,
-            "main"
-                | "settings"
-                | "popup"
-                | "new"
-                | "navigation"
-                | "tray"
-                | "splash"
-                | "splash-skip"
-                | "splash-still"
-                | "splash-record"
-        ) {
+        if !window::diagnostic_view(view) {
             return Err("Unknown diagnostic view".into());
         }
         return window::run_diagnostic(view, std::path::PathBuf::from(&args[3]));

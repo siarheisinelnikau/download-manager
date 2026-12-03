@@ -317,6 +317,15 @@ impl TrayIconBuilder {
     pub fn build(self) -> Result<TrayIcon> {
         TrayIcon::with_id(self.id, self.attrs)
     }
+
+    /// Build the native message window and menu subclass for app-owned diagnostics.
+    ///
+    /// The shell icon is not registered, for example when running in a sandbox.
+    #[cfg(windows)]
+    pub fn build_for_review(self) -> Result<TrayIcon> {
+        let tray = platform_impl::TrayIcon::new_for_review(self.id.clone(), self.attrs)?;
+        Ok(TrayIcon { id: self.id, tray: Rc::new(RefCell::new(tray)) })
+    }
 }
 
 /// Tray icon struct and associated methods.
@@ -467,6 +476,18 @@ impl TrayIcon {
     #[cfg(windows)]
     pub fn window_handle(&self) -> windows_sys::Win32::Foundation::HWND {
         self.tray.borrow().hwnd()
+    }
+
+    /// Deliver a shell click callback to this icon's owned window for in-process review.
+    #[cfg(windows)]
+    pub fn review_click(&self, double: bool) {
+        self.tray.borrow().review_click(double);
+    }
+
+    /// Deliver a native menu command by position to this icon's owned window.
+    #[cfg(windows)]
+    pub fn review_menu_selection(&self, position: i32) -> bool {
+        self.tray.borrow().review_menu_selection(position)
     }
 
     /// Get the tray icon's underlying [NSStatusItem](objc2_app_kit::NSStatusItem) **macOS only**.

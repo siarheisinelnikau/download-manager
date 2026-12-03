@@ -1,3 +1,12 @@
+# DownloadManager v0.4.9
+
+Three large document pieces now sweep into view and assemble into a single file. The finished document flies into the first visible download card or onto the empty queue's illustration as the real window appears.
+
+- Reopening a hidden window from the app shortcut follows the launch splash preference. The tray preference independently controls openings initiated from the tray.
+- The Ubuntu window honors the desktop animation preference even when the tray backend is unavailable. Reduced motion shows one still and the app remains ready for immediate dismissal.
+
+[Changes since v0.4.8](https://github.com/siarheisinelnikau/download-manager/compare/v0.4.8...v0.4.9)
+
 # DownloadManager v0.4.8
 
 The opening screen now follows a file from incoming data streams to a completed download, then reveals the real queue or tray popup. The app combines original cobalt artwork with an animated document and uses a composed still when system animations are disabled.

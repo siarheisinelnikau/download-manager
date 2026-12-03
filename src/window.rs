@@ -26,6 +26,11 @@ const RENDERER: &str = if cfg!(windows) {
     "egui CPU rasterizer -> softbuffer X11"
 };
 
+enum Opening {
+    Launch,
+    Tray,
+}
+
 enum UserEvent {
     FolderSelected {
         generation: u64,
@@ -151,10 +156,10 @@ impl Capture {
 }
 
 const PHASES: [(&str, u64); 5] = [
-    ("visible_settle", 2),
+    ("visible_settle", 3),
     ("visible_idle", 5),
     ("hidden", 3),
-    ("restored_settle", 2),
+    ("restored_settle", 3),
     ("restored_idle", 5),
 ];
 
@@ -165,6 +170,53 @@ enum SplashReview {
     Still,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewRoute {
+    Tray(crate::tray::ReviewAction),
+    Shortcut,
+    BackgroundShortcut,
+}
+
+impl ReviewRoute {
+    fn parse(view: &str) -> Option<Self> {
+        use crate::tray::ReviewAction as A;
+        match view {
+            "splash-native-icon" | "splash-record-icon" => Some(Self::Tray(A::Icon)),
+            #[cfg(windows)]
+            "splash-native-double" => Some(Self::Tray(A::DoubleClick)),
+            "splash-native-menu" | "splash-record-menu" => Some(Self::Tray(A::Open)),
+            "splash-native-new" => Some(Self::Tray(A::NewDownload)),
+            "splash-native-settings" => Some(Self::Tray(A::Settings)),
+            "splash-shortcut" => Some(Self::Shortcut),
+            "splash-background-shortcut" => Some(Self::BackgroundShortcut),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tray(action) => action.name(),
+            Self::Shortcut | Self::BackgroundShortcut => "second normal executable launch",
+        }
+    }
+}
+
+pub fn diagnostic_view(view: &str) -> bool {
+    matches!(
+        view,
+        "main"
+            | "settings"
+            | "popup"
+            | "new"
+            | "navigation"
+            | "tray"
+            | "splash"
+            | "splash-skip"
+            | "splash-still"
+            | "splash-record"
+    ) || ReviewRoute::parse(view).is_some()
+}
+
 struct Diagnostic {
     new_download: bool,
     navigation: bool,
@@ -173,6 +225,11 @@ struct Diagnostic {
     popup: bool,
     tray: bool,
     splash: Option<SplashReview>,
+    review_route: Option<ReviewRoute>,
+    opening_callback: Option<&'static str>,
+    first_present_ms: Option<f64>,
+    repeat_open_at: Option<Instant>,
+    repeated_visible_callback: bool,
     splash_started: Option<Instant>,
     splash_durations_ms: Vec<f64>,
     splash_skips: usize,
@@ -192,6 +249,7 @@ struct Diagnostic {
 }
 impl Diagnostic {
     fn new(path: PathBuf, view: &str) -> Self {
+        let review_route = ReviewRoute::parse(view);
         Self {
             new_download: view == "new",
             navigation: view == "navigation",
@@ -203,12 +261,19 @@ impl Diagnostic {
                 "splash" | "splash-record" => Some(SplashReview::Animate),
                 "splash-skip" => Some(SplashReview::Skip),
                 "splash-still" => Some(SplashReview::Still),
-                _ => None,
+                _ => review_route.map(|_| SplashReview::Animate),
             },
+            review_route,
+            opening_callback: None,
+            first_present_ms: None,
+            repeat_open_at: None,
+            repeated_visible_callback: false,
             splash_started: None,
             splash_durations_ms: Vec::new(),
             splash_skips: 0,
-            recording: (view == "splash-record").then(splash_record::Recording::default),
+            recording: view
+                .starts_with("splash-record")
+                .then(splash_record::Recording::default),
             activation: None,
             window_id: None,
             opened: false,
@@ -257,7 +322,7 @@ impl Diagnostic {
             self.next = None;
             return true;
         }
-        if self.phase == 2 {
+        if self.phase == 2 && !self.tray && self.splash.is_none() {
             window.set_visible(false);
         }
         if self.phase == 3 && !self.tray && self.splash.is_none() {
@@ -275,7 +340,12 @@ impl Diagnostic {
                     && s["counts"]["native_changes"] == 0
             })
             .collect();
-        let gate = ["visible_idle", "restored_idle"]
+        let required = if self.review_route == Some(ReviewRoute::BackgroundShortcut) {
+            &["restored_idle"][..]
+        } else {
+            &["visible_idle", "restored_idle"][..]
+        };
+        let gate = required
             .iter()
             .all(|state| quiet_visible.iter().any(|s| s["state"] == *state))
             && quiet_visible.iter().all(|s| {
@@ -290,6 +360,8 @@ impl Diagnostic {
             });
         let report = serde_json::json!({"renderer":RENDERER, "executable":std::env::current_exe()?, "pid":std::process::id(),
             "settings_page":self.settings,"new_download":self.new_download,"navigation":self.navigation,"popup":self.popup,"tray_lifecycle":self.tray,"splash_lifecycle":self.splash.is_some(),"splash_durations_ms":self.splash_durations_ms,"splash_skips":self.splash_skips,"complete":self.phase==PHASES.len(),"idle_hidden_render_gate":gate,"samples":self.samples,"repaint_causes":self.repaint_causes,"native_events":self.native_events,
+            "review_route":self.review_route.map(ReviewRoute::name),"opening_callback":self.opening_callback,
+            "opening_to_first_present_ms":self.first_present_ms,"repeated_visible_callback":self.repeated_visible_callback,
             "limitations":"No keyboard/mouse automation or GPU telemetry. The disposable diagnostic window is not activated and disables its own cursor hit-testing to isolate idle samples from unrelated pointer movement. Normal input behavior is unchanged. Lifecycle transitions are initiated by the application; perceived stutter still needs user confirmation."});
         std::fs::write(&self.path, serde_json::to_vec_pretty(&report)?)?;
         if let Some(recording) = &self.recording {
@@ -342,9 +414,11 @@ struct CpuHost {
     launch: Launch,
     launch_pending: bool,
     activation_pending: bool,
+    pending_tray_open: Option<crate::tray::Command>,
     splash: Option<splash::Splash>,
     splash_art: Option<egui::TextureHandle>,
     popup: bool,
+    review_callback_at: Option<Instant>,
     settings_compact: bool,
     popup_focused: bool,
     last_popup_dismissed: Option<Instant>,
@@ -408,9 +482,11 @@ impl CpuHost {
             launch: Launch::Open,
             launch_pending: false,
             activation_pending: false,
+            pending_tray_open: None,
             splash: None,
             splash_art: None,
             popup: false,
+            review_callback_at: None,
             settings_compact: false,
             popup_focused: false,
             last_popup_dismissed: None,
@@ -440,14 +516,29 @@ impl CpuHost {
             explicit_review_size: false,
         }
     }
-    fn hidden(&self) -> bool {
+    fn needs_restore(&self) -> bool {
         !self.shown
-            || self.occluded
             || self
                 .window
                 .as_ref()
                 .is_some_and(|w| w.is_minimized() == Some(true) || w.is_visible() == Some(false))
     }
+
+    fn hidden(&self) -> bool {
+        self.occluded || self.needs_restore()
+    }
+
+    fn tray_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.tray.as_ref().is_some_and(crate::tray::Tray::available)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.tray.is_some()
+        }
+    }
+
     fn schedule(&mut self, when: Instant) {
         self.dirty = true;
         if !self.hidden() {
@@ -570,7 +661,7 @@ impl CpuHost {
         self.restore_with_anchor(None);
     }
 
-    fn finish_launch(&mut self) {
+    fn finish_launch(&mut self, event_loop: &ActiveEventLoop) {
         let Some(app) = &self.app else {
             return;
         };
@@ -579,10 +670,10 @@ impl CpuHost {
         }
         self.launch_pending = false;
         let activation = std::mem::take(&mut self.activation_pending);
-        if self.launch == Launch::Open {
-            if app.ready() && app.snapshot().state.settings.splash_on_launch {
-                self.start_splash();
-            }
+        if let Some(command) = self.pending_tray_open.take() {
+            self.dispatch_tray(event_loop, command);
+        } else if self.launch == Launch::Open {
+            self.prepare_opening(Opening::Launch);
             self.restore_full();
         } else if activation {
             self.activate();
@@ -594,14 +685,28 @@ impl CpuHost {
             self.activation_pending = true;
             return;
         }
-        if self.hidden() {
-            self.splash = None;
+        if self.needs_restore() {
+            self.prepare_opening(Opening::Launch);
         }
         self.app.as_mut().unwrap().show_queue();
         self.restore_full();
     }
 
-    fn start_splash(&mut self) {
+    fn prepare_opening(&mut self, opening: Opening) {
+        let enabled = self.app.as_ref().is_some_and(|app| {
+            if !app.ready() {
+                return false;
+            }
+            let settings = &app.snapshot().state.settings;
+            match opening {
+                Opening::Launch => settings.splash_on_launch,
+                Opening::Tray => settings.splash_on_tray_open,
+            }
+        });
+        if !enabled {
+            self.splash = None;
+            return;
+        }
         #[cfg(windows)]
         let animated = {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -631,18 +736,6 @@ impl CpuHost {
             .as_ref()
             .is_some_and(|d| d.splash == Some(SplashReview::Still));
         self.splash = Some(splash::Splash::new(animated && !force_still));
-    }
-
-    fn start_tray_splash(&mut self) {
-        if self
-            .app
-            .as_ref()
-            .is_some_and(|app| app.ready() && app.snapshot().state.settings.splash_on_tray_open)
-        {
-            self.start_splash();
-        } else {
-            self.splash = None;
-        }
     }
 
     fn restore_with_anchor(&mut self, settings_anchor: Option<(f64, f64)>) {
@@ -774,12 +867,8 @@ impl CpuHost {
         {
             return;
         }
-        if self.popup
-            && self
-                .window
-                .as_ref()
-                .is_some_and(|w| w.is_visible() == Some(true))
-        {
+        let reopening = self.needs_restore();
+        if self.popup && !reopening {
             self.hide_to_tray();
             return;
         }
@@ -818,7 +907,11 @@ impl CpuHost {
             .min((work.3 - work.1 - 16.) / scale)
             .max(220.);
         let _ = window.request_inner_size(LogicalSize::new(width, height));
-        self.start_tray_splash();
+        if reopening {
+            self.prepare_opening(Opening::Tray);
+        } else {
+            self.splash = None;
+        }
         self.shown = true;
         window.set_visible(true);
         self.place_popup();
@@ -860,12 +953,66 @@ impl CpuHost {
         (on_screen != 0).then_some((f64::from(x), f64::from(y)))
     }
 
+    fn note_review_callback(&mut self, from: &'static str) {
+        let restoring = self.needs_restore();
+        if let Some(d) = &mut self.diagnostic
+            && d.review_route.is_some()
+            && d.phase == 3
+        {
+            if restoring {
+                d.opening_callback = Some(from);
+                self.review_callback_at = Some(Instant::now());
+            } else {
+                d.repeated_visible_callback = true;
+            }
+        }
+    }
+
+    fn exercise_opening(&mut self, event_loop: &ActiveEventLoop, route: Option<ReviewRoute>) {
+        match route {
+            Some(ReviewRoute::Tray(action)) => {
+                if !self
+                    .tray
+                    .as_ref()
+                    .is_some_and(|tray| tray.review_opening(action))
+                {
+                    self.fail(
+                        event_loop,
+                        "The native tray review entry point is unavailable",
+                    );
+                }
+            }
+            Some(ReviewRoute::Shortcut | ReviewRoute::BackgroundShortcut) => {
+                let child =
+                    std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+                match child {
+                    Ok(child) => self.diagnostic.as_mut().unwrap().activation = Some(child),
+                    Err(error) => self.fail(event_loop, error),
+                }
+            }
+            None => self.dispatch_tray(event_loop, crate::tray::Command::Queue),
+        }
+    }
+
     fn dispatch_tray(&mut self, event_loop: &ActiveEventLoop, command: crate::tray::Command) {
         use crate::tray::Command as T;
-        if matches!(command, T::Queue | T::Settings | T::NewDownload)
-            && (self.hidden() || self.popup)
-        {
-            self.start_tray_splash();
+        if let Some(from) = match command {
+            T::Popup { .. } => Some("tray icon activation"),
+            #[cfg(target_os = "linux")]
+            T::QuickDownloads => Some("tray icon activation"),
+            T::Queue => Some("tray queue command"),
+            T::Settings => Some("tray settings command"),
+            T::NewDownload => Some("tray new download command"),
+            _ => None,
+        } {
+            if self.launch_pending {
+                self.pending_tray_open = Some(command);
+                return;
+            }
+            self.note_review_callback(from);
+        }
+        if matches!(command, T::Queue | T::Settings | T::NewDownload) && self.needs_restore() {
+            self.prepare_opening(Opening::Tray);
         }
         match command {
             T::Popup { x, y } => self.toggle_popup((x, y)),
@@ -1057,7 +1204,7 @@ impl CpuHost {
                 }
             }
         }
-        let splash_frame = self.splash.as_mut().and_then(|splash| splash.frame(start));
+        let splash_frame = self.splash.as_ref().and_then(|splash| splash.frame(start));
         if splash_frame.is_none() {
             self.splash = None;
         }
@@ -1066,8 +1213,11 @@ impl CpuHost {
             .as_ref()
             .and_then(|capture| capture.splash)
             .or_else(|| splash_frame.map(|(scene, _)| scene));
-        if scene.is_some() && self.splash_art.is_none() {
-            self.splash_art = splash::artwork(&self.ctx);
+        if scene.is_some()
+            && self.splash_art.is_none()
+            && let Ok(image) = splash::decode_art()
+        {
+            self.splash_art = Some(splash::artwork(&self.ctx, image));
         }
         let output = self.ctx.run(raw, |ctx| {
             let app = self.app.as_mut().unwrap();
@@ -1079,8 +1229,9 @@ impl CpuHost {
                 }
             }
             if let Some(scene) = scene {
-                let hint = app.splash_hint(ctx);
-                splash::paint(ctx, self.splash_art.as_ref(), app.brand_icon(), hint, scene);
+                let labels = app.splash_labels(ctx);
+                let destination = scene.shows_app().then(|| app.opening_target()).flatten();
+                splash::paint(ctx, self.splash_art.as_ref(), labels, destination, scene);
             }
         });
         let ui_end = Instant::now();
@@ -1153,10 +1304,18 @@ impl CpuHost {
             self.counters.splash_presents += 1;
         }
         let present_end = Instant::now();
+        if let Some(splash) = &mut self.splash {
+            splash.presented(present_end);
+        }
         if let Some(d) = &mut self.diagnostic
             && d.splash.is_some()
         {
-            if let Some(recording) = &mut d.recording {
+            if let Some(at) = self.review_callback_at.take() {
+                d.first_present_ms = Some((present_end - at).as_secs_f64() * 1000.);
+            }
+            if (d.review_route.is_none() || d.phase == 3)
+                && let Some(recording) = &mut d.recording
+            {
                 recording.observe(
                     present_end,
                     &self.retained,
@@ -1290,29 +1449,57 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 Some(8192),
             ));
             self.app = Some(crate::ui::App::new(&self.ctx, self.wake.clone()));
-            if self.capture.is_none() && self.diagnostic.as_ref().is_none_or(|d| d.tray) {
-                match crate::tray::Tray::new(self.tray_sender.clone()) {
-                    Ok(tray) => self.tray = Some(tray),
-                    Err(error) => {
-                        if self.launch == Launch::Background {
-                            event_loop.exit();
-                            return Ok(());
-                        }
-                        if let Some(d) = &mut self.diagnostic {
-                            d.samples.push(serde_json::json!({"state":"tray_unavailable","error":error.to_string()}));
-                        }
-                        self.app
-                            .as_mut()
-                            .unwrap()
-                            .tray_unavailable(&error.to_string());
-                    }
+            let want_tray = self.capture.is_none()
+                && self
+                    .diagnostic
+                    .as_ref()
+                    .is_none_or(|d| d.tray || d.review_route.is_some());
+            #[cfg(target_os = "linux")]
+            let tray = self
+                .capture
+                .is_none()
+                .then(|| crate::tray::Tray::new(self.tray_sender.clone(), want_tray));
+            #[cfg(not(target_os = "linux"))]
+            let tray = want_tray.then(|| {
+                let tray = crate::tray::Tray::new(self.tray_sender.clone());
+                #[cfg(windows)]
+                if let Err(error) = &tray
+                    && let Some(d) = &mut self.diagnostic
+                    && d.review_route.is_some()
+                {
+                    d.samples.push(serde_json::json!({"state":"shell_tray_unavailable","error":error.to_string()}));
+                    return crate::tray::Tray::new_for_review(self.tray_sender.clone());
                 }
+                tray
+            });
+            let tray_error = match tray {
+                Some(Ok(tray)) => {
+                    #[cfg(target_os = "linux")]
+                    let error = tray.error().map(ToString::to_string);
+                    #[cfg(not(target_os = "linux"))]
+                    let error = None;
+                    self.tray = Some(tray);
+                    error
+                }
+                Some(Err(error)) => Some(error.to_string()),
+                None => None,
+            };
+            if let Some(error) = tray_error.filter(|_| want_tray) {
+                if self.launch == Launch::Background {
+                    event_loop.exit();
+                    return Ok(());
+                }
+                if let Some(d) = &mut self.diagnostic {
+                    d.samples
+                        .push(serde_json::json!({"state":"tray_unavailable","error":error}));
+                }
+                self.app.as_mut().unwrap().tray_unavailable(&error);
             }
             if !self.launch_pending {
                 window.request_redraw();
             }
             self.window = Some(window);
-            self.finish_launch();
+            self.finish_launch(event_loop);
             if self.capture.is_none() && self.diagnostic.is_none() {
                 download_manager::updater::cleanup_pending();
             }
@@ -1344,9 +1531,12 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 self.schedule(Instant::now());
             }
             UserEvent::Tray(command) => self.dispatch_tray(event_loop, command),
-            UserEvent::Activate => self.activate(),
+            UserEvent::Activate => {
+                self.note_review_callback("single-instance IPC");
+                self.activate();
+            }
             UserEvent::BackendChanged => {
-                self.finish_launch();
+                self.finish_launch(event_loop);
                 let snapshot = self.app.as_ref().unwrap().snapshot();
                 if let Some(tray) = &mut self.tray {
                     tray.update(&snapshot);
@@ -1397,7 +1587,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
         }
         match event {
             WindowEvent::CloseRequested => {
-                if self.tray.is_some()
+                if self.tray_available()
                     && !self.quitting
                     && self
                         .app
@@ -1449,11 +1639,9 @@ impl ApplicationHandler<UserEvent> for CpuHost {
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        if self
-            .diagnostic
-            .as_ref()
-            .is_some_and(|d| d.phase > 0 && self.counters.layouts - d.baseline.layouts > 64)
-        {
+        if self.diagnostic.as_ref().is_some_and(|d| {
+            matches!(d.phase, 1 | 2 | 4) && self.counters.layouts - d.baseline.layouts > 64
+        }) {
             self.fail(
                 event_loop,
                 "Diagnostic stopped: unexpected sustained UI work; inspect repaint causes",
@@ -1481,8 +1669,27 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 .as_mut()
                 .unwrap()
                 .advance(self.counters, self.window.as_ref().unwrap());
-            if old_phase == 2 && self.diagnostic.as_ref().is_some_and(|d| d.splash.is_some()) {
-                self.dispatch_tray(event_loop, crate::tray::Command::Queue);
+            let d = self.diagnostic.as_ref().unwrap();
+            if d.splash.is_some() {
+                match (old_phase, d.phase) {
+                    (1, 2) => self.hide_to_tray(),
+                    (2, 3) => {
+                        let route = d.review_route;
+                        self.exercise_opening(event_loop, route);
+                        if matches!(
+                            route,
+                            Some(
+                                ReviewRoute::Shortcut
+                                    | ReviewRoute::BackgroundShortcut
+                                    | ReviewRoute::Tray(crate::tray::ReviewAction::Open)
+                            )
+                        ) {
+                            self.diagnostic.as_mut().unwrap().repeat_open_at =
+                                Some(now + Duration::from_millis(2400));
+                        }
+                    }
+                    _ => {}
+                }
             }
             if self.diagnostic.as_ref().is_some_and(|d| d.navigation) {
                 let phase = self.diagnostic.as_ref().unwrap().phase;
@@ -1548,6 +1755,13 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 }
             }
         }
+        if let Some(d) = &mut self.diagnostic
+            && d.repeat_open_at.is_some_and(|t| t <= now)
+        {
+            d.repeat_open_at = None;
+            let route = d.review_route;
+            self.exercise_opening(event_loop, route);
+        }
         if self.deadline.is_some_and(|t| t <= now) {
             self.deadline = None;
             if !self.hidden() {
@@ -1558,6 +1772,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
             self.deadline,
             self.capture.as_ref().and_then(|c| c.deadline),
             self.diagnostic.as_ref().and_then(|d| d.next),
+            self.diagnostic.as_ref().and_then(|d| d.repeat_open_at),
         ]
         .into_iter()
         .flatten()
@@ -1576,7 +1791,13 @@ pub fn run_capture(
     run_mode(Some(Capture::new(path, view)), None, size, Launch::Open)
 }
 pub fn run_diagnostic(view: &str, path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    run_mode(None, Some(Diagnostic::new(path, view)), None, Launch::Open)
+    let diagnostic = Diagnostic::new(path, view);
+    let launch = if diagnostic.review_route == Some(ReviewRoute::BackgroundShortcut) {
+        Launch::Background
+    } else {
+        Launch::Open
+    };
+    run_mode(None, Some(diagnostic), None, launch)
 }
 fn run_mode(
     capture: Option<Capture>,
@@ -1602,7 +1823,12 @@ fn run_mode(
     } else if host.settings_compact {
         host.size = SETTINGS_SIZE;
     }
-    if host.capture.is_none() && host.diagnostic.as_ref().is_none_or(|d| d.tray) {
+    if host.capture.is_none()
+        && host
+            .diagnostic
+            .as_ref()
+            .is_none_or(|d| d.tray || d.review_route.is_some())
+    {
         let proxy = event_loop.create_proxy();
         match crate::instance::acquire(
             &download_manager::storage::data_directory()?,
@@ -1620,7 +1846,7 @@ fn run_mode(
         host.explicit_review_size = true;
     }
     event_loop.run_app(&mut host)?;
-    let tray_created = host.tray.is_some();
+    let tray_created = host.tray_available();
     let tray_window = host.tray.as_ref().and_then(|t| t.native_window());
     drop(host.tray.take());
     #[cfg(windows)]
@@ -1638,6 +1864,18 @@ fn run_mode(
             .and_then(|child| child.try_wait().ok().flatten())
             .and_then(|status| status.code());
         d.samples.push(serde_json::json!({"state":"tray_cleanup","tray_created":tray_created,"tray_dropped":host.tray.is_none(),"tray_native_window_destroyed":tray_window_destroyed,"duplicate_activation_exit":activation,"same_main_window":d.window_id.is_some() && d.window_id==host.window.as_ref().map(|w|w.id()),"quit_requested_while_hidden":host.window.as_ref().is_some_and(|w|w.is_visible()==Some(false))}));
+    }
+    if let Some(d) = &mut host.diagnostic
+        && matches!(
+            d.review_route,
+            Some(ReviewRoute::Shortcut | ReviewRoute::BackgroundShortcut)
+        )
+    {
+        let status = d
+            .activation
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten());
+        d.samples.push(serde_json::json!({"state":"shortcut_exit","code":status.and_then(|status| status.code())}));
     }
     if let Some(d) = &mut host.diagnostic
         && d.navigation

@@ -17,6 +17,29 @@ pub enum Command {
     Quit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReviewAction {
+    Icon,
+    #[cfg(windows)]
+    DoubleClick,
+    Open,
+    NewDownload,
+    Settings,
+}
+
+impl ReviewAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Icon => "icon",
+            #[cfg(windows)]
+            Self::DoubleClick => "double click",
+            Self::Open => "Show downloads",
+            Self::NewDownload => "New download",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 pub fn tooltip(snapshot: &Snapshot) -> String {
     let language = snapshot.state.settings.language;
@@ -86,6 +109,24 @@ pub struct NativeTray {
 #[cfg(any(windows, target_os = "linux"))]
 impl NativeTray {
     pub fn new(send: std::sync::Arc<dyn Fn(Command) + Send + Sync>) -> anyhow::Result<Self> {
+        Self::create(
+            send,
+            #[cfg(windows)]
+            false,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn new_for_review(
+        send: std::sync::Arc<dyn Fn(Command) + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        Self::create(send, true)
+    }
+
+    fn create(
+        send: std::sync::Arc<dyn Fn(Command) + Send + Sync>,
+        #[cfg(windows)] review_only: bool,
+    ) -> anyhow::Result<Self> {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -124,7 +165,7 @@ impl NativeTray {
                 )
             }
             .clamp(16, 256) as u32;
-            TrayIconBuilder::new()
+            let builder = TrayIconBuilder::new()
                 .with_id("download-manager")
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
@@ -133,8 +174,12 @@ impl NativeTray {
                     crate::icons::rgba(side),
                     side,
                     side,
-                )?)
-                .build()?
+                )?);
+            if review_only {
+                builder.build_for_review()?
+            } else {
+                builder.build()?
+            }
         };
         #[cfg(target_os = "linux")]
         let icon = linux::Icon::new(menu, send.clone())?;
@@ -248,6 +293,19 @@ impl NativeTray {
             .map(|r| (r.position.x + r.size.width as f64 / 2., r.position.y))
     }
     #[cfg(windows)]
+    pub fn review_opening(&self, action: ReviewAction) -> bool {
+        match action {
+            ReviewAction::Icon | ReviewAction::DoubleClick => {
+                self._icon.review_click(action == ReviewAction::DoubleClick);
+                true
+            }
+            ReviewAction::Open => self._icon.review_menu_selection(0),
+            ReviewAction::NewDownload => self._icon.review_menu_selection(1),
+            ReviewAction::Settings => self._icon.review_menu_selection(5),
+        }
+    }
+
+    #[cfg(windows)]
     pub fn native_window(&self) -> Option<usize> {
         Some(self._icon.window_handle() as usize)
     }
@@ -294,6 +352,9 @@ impl Tray {
         anyhow::bail!("System tray is supported on Windows only")
     }
     pub fn update(&mut self, _: &Snapshot) {}
+    pub fn review_opening(&self, _: ReviewAction) -> bool {
+        false
+    }
     pub fn anchor(&self) -> Option<(f64, f64)> {
         None
     }

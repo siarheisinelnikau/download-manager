@@ -6,9 +6,9 @@ use std::{
     time::Instant,
 };
 
-// The standard opening takes about 40 frames. Bound memory and capture time even
+// The standard opening takes about 60 frames. Bound memory and capture time even
 // if the host requests extra redraws.
-const FRAME_LIMIT: usize = 96;
+const FRAME_LIMIT: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Recording {

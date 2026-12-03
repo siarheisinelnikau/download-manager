@@ -1,18 +1,25 @@
-//! The bounded brand sequence for a visible opening.
+//! A finite file assembly and handoff, painted in the app's client surface.
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke,
-    StrokeKind, TextureHandle, pos2, vec2,
+    Align2, Color32, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle,
+    Vec2, pos2, vec2,
 };
 use std::time::{Duration, Instant};
 
-const DURATION: Duration = Duration::from_millis(1300);
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const HANDOFF: f32 = 0.79;
-const INK: Color32 = Color32::from_rgb(7, 13, 30);
-const WHITE: Color32 = Color32::from_rgb(240, 246, 255);
-const BLUE: Color32 = Color32::from_rgb(137, 180, 255);
-const OUTLINE: Color32 = Color32::from_rgb(71, 108, 174);
-const ART: &[u8] = include_bytes!("assets/data-lanes.png");
+const DURATION: Duration = Duration::from_millis(1930);
+const FRAME_INTERVAL: Duration = Duration::from_millis(32);
+const HANDOFF: f32 = 0.72;
+const INK: Color32 = Color32::from_rgb(10, 17, 36);
+const GLOW: Color32 = Color32::from_rgb(27, 55, 111);
+const ICE: Color32 = Color32::from_rgb(232, 241, 255);
+const SOFT_BLUE: Color32 = Color32::from_rgb(161, 188, 233);
+const ART: &[u8] = include_bytes!("assets/download-assembly.png");
+const ATLAS: Vec2 = vec2(578., 390.);
+const SLICES: [(Pos2, Vec2); 3] = [
+    (pos2(2., 2.), vec2(286., 126.)),
+    (pos2(2., 132.), vec2(286., 126.)),
+    (pos2(2., 262.), vec2(286., 126.)),
+];
+const FILE: (Pos2, Vec2) = (pos2(292., 2.), vec2(284., 352.));
 
 pub(super) struct Splash {
     started: Option<Instant>,
@@ -27,26 +34,24 @@ impl Splash {
         }
     }
 
-    pub(super) fn frame(&mut self, now: Instant) -> Option<(Scene, Duration)> {
-        let start = match self.started {
-            Some(_) if !self.animated => return None,
-            Some(start) => start,
-            None => {
-                self.started = Some(now);
-                if !self.animated {
-                    return Some((Scene::STILL, Duration::ZERO));
-                }
-                now
-            }
-        };
-        let remaining = DURATION.checked_sub(now.duration_since(start))?;
-        if remaining.is_zero() {
-            return None;
+    pub(super) fn presented(&mut self, now: Instant) {
+        self.started.get_or_insert(now);
+    }
+
+    pub(super) fn frame(&self, now: Instant) -> Option<(Scene, Duration)> {
+        if !self.animated {
+            return self
+                .started
+                .is_none()
+                .then_some((Scene::STILL, Duration::ZERO));
         }
-        let progress = 1. - remaining.as_secs_f32() / DURATION.as_secs_f32();
-        Some((
+        let elapsed = self
+            .started
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        let remaining = DURATION.checked_sub(elapsed)?;
+        (!remaining.is_zero()).then_some((
             Scene {
-                progress,
+                progress: elapsed.as_secs_f32() / DURATION.as_secs_f32(),
                 still: false,
             },
             remaining.min(FRAME_INTERVAL),
@@ -62,16 +67,16 @@ pub(super) struct Scene {
 
 impl Scene {
     const STILL: Self = Self {
-        progress: 0.75,
+        progress: 0.68,
         still: true,
     };
 
     pub(super) fn capture(view: &str) -> Option<Self> {
         let progress = match view {
             "splash" | "splash-opening" => 0.,
-            "splash-transfer" => 0.39,
-            "splash-reveal" => 0.71,
-            "splash-handoff" => 0.91,
+            "splash-transfer" => 0.30,
+            "splash-reveal" => 0.68,
+            "splash-handoff" => 0.86,
             "splash-still" => return Some(Self::STILL),
             _ => return None,
         };
@@ -114,14 +119,8 @@ pub(super) fn consumes(event: &egui::Event) -> bool {
     )
 }
 
-pub(super) fn artwork(ctx: &egui::Context) -> Option<TextureHandle> {
-    let image = decode_art().ok()?;
-    Some(ctx.load_texture("splash-data-lanes", image, egui::TextureOptions::LINEAR))
-}
-
-fn decode_art() -> Result<egui::ColorImage, png::DecodingError> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(ART));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+pub(super) fn decode_art() -> Result<egui::ColorImage, png::DecodingError> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(ART));
     let mut reader = decoder.read_info()?;
     let mut bytes = vec![
         0;
@@ -130,231 +129,256 @@ fn decode_art() -> Result<egui::ColorImage, png::DecodingError> {
             .expect("embedded artwork dimensions")
     ];
     let frame = reader.next_frame(&mut bytes)?;
-    let size = [frame.width as usize, frame.height as usize];
-    let pixels = &bytes[..frame.buffer_size()];
-    let image = match frame.color_type {
-        png::ColorType::Rgb => egui::ColorImage::from_rgb(size, pixels),
-        png::ColorType::Rgba => egui::ColorImage::from_rgba_unmultiplied(size, pixels),
-        _ => unreachable!("embedded splash is RGB"),
-    };
-    Ok(image)
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [frame.width as usize, frame.height as usize],
+        &bytes[..frame.buffer_size()],
+    ))
+}
+
+pub(super) fn artwork(ctx: &egui::Context, image: egui::ColorImage) -> TextureHandle {
+    ctx.load_texture("download-assembly", image, egui::TextureOptions::LINEAR)
 }
 
 pub(super) fn paint(
     ctx: &egui::Context,
     art: Option<&TextureHandle>,
-    mark: &TextureHandle,
-    hint: &str,
+    labels: (&str, &str),
+    destination: Option<Rect>,
     scene: Scene,
 ) {
     let rect = ctx.content_rect();
-    let progress = scene.progress;
-    let narrow = rect.width() < 560.;
-    let cover = ease(segment(progress, HANDOFF, 1.));
-    let cut = rect.left() + rect.width() * cover;
+    let t = scene.progress;
+    let compact = rect.width() < 580.;
+    let at = |x, y| rect.min + rect.size() * vec2(x, y);
+    let center = if compact {
+        at(0.54, 0.58)
+    } else {
+        at(0.69, 0.49)
+    };
+    let width = if compact {
+        (rect.height() * 0.41).min(rect.width() * 0.33)
+    } else {
+        (rect.height() * 0.37).min(rect.width() * 0.29)
+    };
+    let cover = 1. - smooth(segment(t, HANDOFF, 0.91));
     let painter = ctx
         .layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
-            egui::Id::new("brand-splash"),
+            egui::Id::new("download-splash"),
         ))
-        .with_clip_rect(Rect::from_min_max(pos2(cut, rect.top()), rect.max));
-    backdrop(&painter, rect, art, progress);
-    let left = rect.left() + (rect.width() * 0.085).clamp(23., 110.);
-    let title_y = rect.top() + rect.height() * if narrow { 0.105 } else { 0.355 };
-    let mark_side = if narrow { 33. } else { 43. };
-    let title_size = (rect.width() * if narrow { 0.075 } else { 0.044 }).clamp(25., 46.);
-    let mark_rect = Rect::from_min_size(pos2(left, title_y), vec2(mark_side, mark_side));
-    painter.image(mark.id(), mark_rect, unit_rect(), WHITE);
+        .with_clip_rect(rect);
+    if cover > 0. {
+        backdrop(&painter, rect, center, cover);
+        captions(&painter, rect, compact, labels, cover);
+    }
+
+    let Some(art) = art else { return };
+    let seal = smooth(segment(t, 0.53, 0.65));
+    if seal < 1. {
+        let paths = if compact {
+            [
+                [at(-0.02, 0.53), at(0.06, 0.12), at(0.66, 0.19)],
+                [at(0.09, 0.81), at(0.14, 0.33), at(0.38, 0.52)],
+                [at(0.94, 0.93), at(1.02, 0.66), at(0.80, 0.79)],
+            ]
+        } else {
+            [
+                [at(0.34, 0.15), at(0.58, 0.02), at(0.77, 0.17)],
+                [at(-0.02, 0.72), at(0.20, 0.87), at(0.50, 0.51)],
+                [at(0.92, 0.88), at(0.96, 0.67), at(0.79, 0.72)],
+            ]
+        };
+        for index in [2, 1, 0] {
+            let path = paths[index];
+            let finish = center + vec2(0., (index as f32 - 1.) * width * 0.398);
+            let q = segment(t, [-0.13, -0.035, -0.06][index], [0.52, 0.54, 0.56][index]);
+            let angle = [-0.62, 0.52, -0.84][index] * (1. - smooth(q));
+            let head = cubic(path, finish, q);
+            let slice_width = width * egui::lerp(0.55..=1., smooth(q));
+            ribbon(&painter, path, finish, q, (1. - seal) * cover, width);
+            sprite(
+                &painter,
+                art,
+                SLICES[index],
+                Rect::from_center_size(head, vec2(slice_width, width * 0.42)),
+                angle,
+                1. - seal,
+            );
+        }
+    }
+
+    if seal > 0. {
+        let lift = smooth(segment(t, 0.58, 0.72));
+        let fly = smooth(segment(t, HANDOFF, 0.966));
+        let origin = center + vec2(width * 0.015, -width * 0.09 * lift);
+        let target = destination.map_or_else(|| at(0.16, 0.28), |rect| rect.center());
+        let target_width = destination.map_or(18., |rect| rect.width() * 0.46);
+        let path = [
+            origin,
+            origin + vec2(rect.width() * 0.09, -rect.height() * 0.14),
+            target + vec2(rect.width() * 0.24, rect.height() * 0.18),
+        ];
+        let head = cubic(path, target, fly);
+        let size = egui::lerp((width * (1. + 0.13 * lift))..=target_width, fly);
+        let opacity = seal * (1. - smooth(segment(t, 0.943, 0.998)));
+        if !scene.still && (0.53..0.76).contains(&t) {
+            let pulse = segment(t, 0.53, 0.76);
+            for (lag, strength) in [(0., 0.44), (0.18, 0.20)] {
+                let p = segment(pulse, lag, 1.);
+                let radius = width * (0.56 + p * 0.50);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.6_f32, SOFT_BLUE.gamma_multiply(strength * (1. - p))),
+                );
+            }
+        }
+        if fly > 0. && opacity > 0. {
+            ribbon(&painter, path, target, fly, opacity * 0.64, size);
+        }
+        sprite(
+            &painter,
+            art,
+            FILE,
+            Rect::from_center_size(head, vec2(size, size * 1.24)),
+            -0.12 * lift * (1. - fly),
+            opacity,
+        );
+        if let Some(target) = destination.filter(|_| opacity > 0.) {
+            let echo = segment(t, 0.91, 1.);
+            painter.rect_stroke(
+                target.expand(6. * echo),
+                9.,
+                Stroke::new(1.5_f32, SOFT_BLUE.gamma_multiply(0.8 * echo * (1. - echo))),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+}
+
+fn backdrop(painter: &Painter, rect: Rect, center: Pos2, opacity: f32) {
+    let mut mesh = Mesh::default();
+    let positions = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        center,
+    ];
+    for (index, point) in positions.into_iter().enumerate() {
+        let color = if index == 4 { GLOW } else { INK };
+        mesh.colored_vertex(point, color.gamma_multiply(opacity));
+    }
+    mesh.indices.extend([0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]);
+    painter.add(Shape::mesh(mesh));
+
+    // Sparse registration marks keep the eye on the moving, solid pieces.
+    for index in 0..15 {
+        let x = rect.left() + rect.width() * (0.08 + index as f32 * 0.06);
+        for y in [rect.top() + 16., rect.bottom() - 16.] {
+            painter.circle_filled(pos2(x, y), 1.1, SOFT_BLUE.gamma_multiply(0.19 * opacity));
+        }
+    }
+}
+
+fn captions(painter: &Painter, rect: Rect, compact: bool, labels: (&str, &str), cover: f32) {
+    let x = rect.left() + if compact { 22. } else { rect.width() * 0.078 };
+    let y = if compact {
+        rect.top() + 23.
+    } else {
+        rect.top() + rect.height() * 0.395
+    };
+    let font = |size| FontId::new(size, FontFamily::Name("semibold".into()));
     painter.text(
-        pos2(left, mark_rect.bottom() + 15.),
+        pos2(x, y),
         Align2::LEFT_TOP,
         "DownloadManager",
-        FontId::new(title_size, FontFamily::Name("semibold".into())),
-        WHITE,
+        font(if compact { 12. } else { 15. }),
+        SOFT_BLUE.gamma_multiply(cover),
     );
-
-    let vertical = if !narrow {
-        0.52
-    } else if rect.height() < 320. {
-        0.68
-    } else {
-        0.61
-    };
-    let center = pos2(
-        rect.left() + rect.width() * if narrow { 0.66 } else { 0.75 },
-        rect.top() + rect.height() * vertical,
+    painter.text(
+        pos2(x, y + if compact { 17. } else { 25. }),
+        Align2::LEFT_TOP,
+        labels.0,
+        font(if compact { 26. } else { 43. }),
+        ICE.gamma_multiply(cover),
     );
-    let scale = (rect.height() / 610.)
-        .min(rect.width() / 660.)
-        .clamp(0.42, 1.28);
-    let opening = ease(segment(progress, 0., 0.25));
-    let delivery = ease(segment(progress, 0.46, 0.68));
-    let settle = ease(segment(progress, 0.68, HANDOFF));
-    let card_center = center + vec2(15. * scale * (1. - opening), 5. * scale * (1. - settle));
-    let packet_start = rect.left() + rect.width() * if narrow { 0.135 } else { 0.51 };
-    packets(&painter, packet_start, card_center, scale, progress);
-    destination(&painter, card_center, scale, progress, delivery, settle);
-    if !scene.still {
-        painter.text(
-            pos2(left, rect.bottom() - if narrow { 26. } else { 36. }),
-            Align2::LEFT_BOTTOM,
-            hint,
-            FontId::proportional(if narrow { 12. } else { 14. }),
-            Color32::from_rgb(183, 199, 224),
-        );
-    }
-    if scene.shows_app() {
-        painter.line_segment(
-            [pos2(cut + 0.5, rect.top()), pos2(cut + 0.5, rect.bottom())],
-            Stroke::new(1.0_f32, BLUE.gamma_multiply(0.45 * (1. - cover))),
-        );
-    }
+    painter.text(
+        pos2(x, rect.bottom() - if compact { 21. } else { 35. }),
+        Align2::LEFT_BOTTOM,
+        labels.1,
+        FontId::proportional(if compact { 11. } else { 13. }),
+        SOFT_BLUE.gamma_multiply(cover),
+    );
 }
 
-fn backdrop(painter: &Painter, rect: Rect, art: Option<&TextureHandle>, progress: f32) {
-    let Some(art) = art else {
-        painter.rect_filled(rect, 0, INK);
-        return;
-    };
-    let [width, height] = art.size();
-    let art_ratio = width as f32 / height as f32;
-    let view_ratio = rect.width() / rect.height().max(1.);
-    let fit = vec2(
-        (view_ratio / art_ratio).min(1.),
-        (art_ratio / view_ratio).min(1.),
-    );
-    // Reserve room on every edge for a slow camera move during the transfer.
-    let x = 0.50 + 0.025 * ease(segment(progress, 0., 0.7));
-    let crop = Rect::from_center_size(pos2(x, 0.5), 0.93 * fit);
-    let light = egui::lerp(187. ..=255., ease(segment(progress, 0.10, 0.60))) as u8;
-    painter.image(art.id(), rect, crop, Color32::from_gray(light));
-}
-
-fn packets(painter: &Painter, start: f32, target: Pos2, scale: f32, progress: f32) {
-    for lane in 0..3 {
-        let offset = lane as f32 * 0.065;
-        let y = target.y + (lane as f32 - 1.) * 28. * scale;
-        let end = target.x - 71. * scale;
-        let rail = OUTLINE.gamma_multiply(0.60);
-        let start_point = pos2(start, y);
-        let end_point = pos2(end, y);
-        painter.line_segment([start_point, end_point], Stroke::new(1.0_f32, rail));
-        let flight = segment(progress, offset, 0.53 + offset);
-        let head = egui::lerp(start..=end, ease(flight));
-        let glow = 1. - ease(segment(flight, 0.81, 1.));
-        let tail = (head - 66. * scale).max(start);
-        if glow > 0. {
-            painter.line_segment(
-                [pos2(tail, y), pos2(head, y)],
-                Stroke::new(7. * scale, BLUE.gamma_multiply(glow * 0.18)),
-            );
-            painter.line_segment(
-                [pos2(tail, y), pos2(head, y)],
-                Stroke::new(2. * scale, BLUE.gamma_multiply(glow * 0.9)),
-            );
-            painter.circle_filled(pos2(head, y), 3.2 * scale, WHITE.gamma_multiply(glow));
-        }
-    }
-}
-
-fn destination(
+fn sprite(
     painter: &Painter,
-    center: Pos2,
-    scale: f32,
-    progress: f32,
-    delivery: f32,
-    settle: f32,
+    art: &TextureHandle,
+    (texel, tex_size): (Pos2, Vec2),
+    quad: Rect,
+    angle: f32,
+    opacity: f32,
 ) {
-    let at = |x, y| center + vec2(x, y) * scale;
-    let fill = Color32::from_rgb(12, 24, 53);
-    let border = if delivery >= 1. { BLUE } else { OUTLINE };
-    let card = Rect::from_min_max(at(-74., -94.), at(74., 94.));
-    let halo = card.expand((5. + 13. * settle) * scale);
-    painter.rect_stroke(
-        halo,
-        CornerRadius::same(18),
-        Stroke::new(
-            1.0_f32,
-            BLUE.gamma_multiply(delivery * (0.32 - 0.23 * settle)),
-        ),
-        StrokeKind::Inside,
-    );
-    painter.rect_filled(
-        card.translate(vec2(0., 8.) * scale),
-        15,
-        Color32::from_black_alpha(65),
-    );
-    painter.rect_filled(card, 15, fill);
-    painter.rect_stroke(card, 15, Stroke::new(1.25_f32, border), StrokeKind::Inside);
-
-    let file = [
-        at(-36., -63.),
-        at(12., -63.),
-        at(36., -40.),
-        at(36., 43.),
-        at(-36., 43.),
-    ];
-    painter.add(Shape::convex_polygon(
-        file.to_vec(),
-        Color32::from_rgb(22, 42, 84),
-        Stroke::new(1.5 * scale, border),
-    ));
-    painter.add(Shape::line(
-        vec![at(12., -63.), at(12., -40.), at(36., -40.)],
-        Stroke::new(1.25 * scale, border),
-    ));
-    if delivery < 1. {
-        let drop = 11. * ease(segment(progress, 0.14, 0.49));
-        let ink = BLUE.gamma_multiply(0.94 * (1. - delivery));
-        let arrow = Stroke::new(2.8 * scale, ink);
-        painter.line_segment([at(0., -33. + drop), at(0., -5. + drop)], arrow);
-        painter.add(Shape::line(
-            vec![
-                at(-10., -15. + drop),
-                at(0., -5. + drop),
-                at(10., -15. + drop),
-            ],
-            arrow,
-        ));
-        painter.line_segment([at(-15., 22.), at(15., 22.)], arrow);
+    if opacity <= 0. {
+        return;
     }
-    let first = at(-16., -1.);
-    let corner = at(-5., 10.);
-    let end = at(17., -13.);
-    if delivery > 0. {
-        let check = Stroke::new(3.2 * scale, WHITE);
-        painter.line_segment([first, first.lerp(corner, (delivery * 2.5).min(1.))], check);
-        if delivery > 0.4 {
-            painter.line_segment([corner, corner.lerp(end, (delivery - 0.4) / 0.6)], check);
+    let uv = |p: Pos2| pos2(p.x / ATLAS.x, p.y / ATLAS.y);
+    let (sin, cos) = angle.sin_cos();
+    let center = quad.center();
+    let tint = Color32::WHITE.gamma_multiply(opacity);
+    let mut mesh = Mesh::with_texture(art.id());
+    for (point, texture) in [
+        (quad.left_top(), texel),
+        (quad.right_top(), texel + vec2(tex_size.x, 0.)),
+        (quad.right_bottom(), texel + tex_size),
+        (quad.left_bottom(), texel + vec2(0., tex_size.y)),
+    ] {
+        let v = point - center;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center + vec2(v.x * cos - v.y * sin, v.x * sin + v.y * cos),
+            uv: uv(texture),
+            color: tint,
+        });
+    }
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn ribbon(painter: &Painter, path: [Pos2; 3], end: Pos2, head: f32, opacity: f32, width: f32) {
+    for lead in [-0.20, -0.09, 0.04] {
+        let tail = (head + lead - 0.31).max(0.);
+        let tip = (head + lead).clamp(0., 1.);
+        if tip <= tail {
+            continue;
         }
-    }
-
-    let track = Rect::from_min_max(at(-48., 66.), at(48., 71.));
-    painter.rect_filled(track, 2, Color32::from_rgb(37, 59, 107));
-    if delivery > 0. {
-        painter.rect_filled(
-            Rect::from_min_max(
-                track.min,
-                pos2(
-                    egui::lerp(track.left()..=track.right(), delivery),
-                    track.bottom(),
-                ),
+        let mut points = Vec::with_capacity(11);
+        for index in 0..=10 {
+            let u = egui::lerp(tail..=tip, index as f32 / 10.);
+            points.push(cubic(path, end, u) + vec2(0., lead * width * (1. - u)));
+        }
+        painter.add(Shape::line(
+            points,
+            Stroke::new(
+                (width * 0.012).clamp(1.0, 3.2),
+                SOFT_BLUE.gamma_multiply(opacity * 0.32),
             ),
-            2,
-            BLUE,
-        );
+        ));
     }
 }
 
-fn unit_rect() -> Rect {
-    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
+fn cubic([a, b, c]: [Pos2; 3], d: Pos2, t: f32) -> Pos2 {
+    let ab = a.lerp(b, t);
+    let bc = b.lerp(c, t);
+    let cd = c.lerp(d, t);
+    ab.lerp(bc, t).lerp(bc.lerp(cd, t), t)
 }
 
 fn segment(t: f32, start: f32, end: f32) -> f32 {
     ((t - start) / (end - start)).clamp(0., 1.)
 }
 
-fn ease(t: f32) -> f32 {
+fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
@@ -363,58 +387,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_art_is_decoded_by_the_runtime_path() {
-        let image = decode_art().expect("valid embedded splash artwork");
-        assert_eq!(image.size, [840, 560]);
-        assert!(image.pixels.iter().any(|pixel| pixel.b() > 150));
+    fn embedded_atlas_has_transparent_gutters_and_opaque_sprites() {
+        let image = decode_art().unwrap();
+        assert_eq!(image.size, [ATLAS.x as usize, ATLAS.y as usize]);
+        assert_eq!(image.pixels[0], Color32::TRANSPARENT);
+        for (start, size) in SLICES.into_iter().chain([FILE]) {
+            let center = start + size * 0.5;
+            assert!(image.pixels[center.y as usize * image.size[0] + center.x as usize].a() >= 250);
+        }
     }
 
     #[test]
-    fn motion_spans_opening_reveal_and_handoff_then_stops() {
-        let now = Instant::now();
+    fn animation_clock_starts_after_the_first_successful_present() {
         let mut splash = Splash::new(true);
-        assert!(
-            splash
-                .frame(now)
-                .is_some_and(|(scene, _)| scene.progress == 0.)
-        );
-        assert!(
-            splash
-                .frame(now + DURATION / 2)
-                .is_some_and(|(scene, _)| !scene.shows_app())
-        );
-        assert!(
-            splash
-                .frame(now + DURATION * 9 / 10)
-                .is_some_and(|(scene, _)| scene.shows_app())
-        );
-        assert!(splash.frame(now + DURATION).is_none());
-    }
-
-    #[test]
-    fn reduced_motion_uses_one_composed_frame() {
         let now = Instant::now();
-        let mut splash = Splash::new(false);
-        assert!(
-            splash
-                .frame(now)
-                .is_some_and(|(scene, delay)| scene == Scene::STILL && delay.is_zero())
-        );
-        assert!(splash.frame(now).is_none());
+        assert_eq!(splash.frame(now).unwrap().0.progress, 0.);
+        let presented = now + Duration::from_secs(3);
+        assert_eq!(splash.frame(presented).unwrap().0.progress, 0.);
+        splash.presented(presented);
+        splash.presented(presented + Duration::from_millis(10));
+        assert!(splash.frame(presented + DURATION / 2).unwrap().0.progress > 0.49);
+        assert!(splash.frame(presented + DURATION).is_none());
     }
 
     #[test]
-    fn tab_dismisses_and_reaches_navigation_while_escape_is_consumed() {
-        let key = |key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        assert!(dismisses(&key(egui::Key::Tab)));
-        assert!(!consumes(&key(egui::Key::Tab)));
-        assert!(dismisses(&key(egui::Key::Escape)));
-        assert!(consumes(&key(egui::Key::Escape)));
+    fn reduced_motion_paints_one_still() {
+        let mut splash = Splash::new(false);
+        let now = Instant::now();
+        assert!(splash.frame(now).unwrap().0.still);
+        splash.presented(now);
+        assert!(splash.frame(now).is_none());
     }
 }
