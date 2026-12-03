@@ -81,6 +81,30 @@ jobs:
               assert all(duration < 180 for duration in durations), report
           PY
           done
+      - name: Restore queue geometry and Light on a fresh Ubuntu display
+        run: |
+          export DOWNLOAD_MANAGER_DATA_DIR="$PWD/.local/placement-test"
+          mkdir -p "$DOWNLOAD_MANAGER_DATA_DIR"
+          printf '%s\n' '{"schema":1,"next_id":1,"settings":{"startup_update_check":false,"splash_on_launch":false,"theme":"Light"},"downloads":[]}' > "$DOWNLOAD_MANAGER_DATA_DIR/state.json"
+          printf '%s\n' '{"main":{"position":[18000,18000],"size":[860,598],"maximized":false}}' > "$DOWNLOAD_MANAGER_DATA_DIR/window-placement.json"
+          for attempt in initial restart; do
+            xvfb-run -a -s '-screen 0 1280x1024x24' dbus-run-session -- timeout 35s /usr/bin/download-manager \
+              --diagnose-ui placement-main "$DOWNLOAD_MANAGER_DATA_DIR/$attempt.json"
+          done
+          python3 - "$DOWNLOAD_MANAGER_DATA_DIR" <<'PY'
+          import json, pathlib, sys
+          profile = pathlib.Path(sys.argv[1])
+          def opening(name):
+              report = json.loads((profile / (name + ".json")).read_text())
+              assert report["complete"] and report["dark_theme"] is False, report
+              return next(sample for sample in report["samples"] if sample["state"] == "visible_settle")
+          first, restart = opening("initial"), opening("restart")
+          assert first["visible"] is not False and restart["visible"] is not False
+          assert first["logical_size"] == restart["logical_size"] == [860, 598]
+          assert first["outer_rect"] == restart["outer_rect"], (first, restart)
+          left, top, right, bottom = restart["outer_rect"]
+          assert 0 <= left < right <= 1280 and 0 <= top < bottom <= 1024, restart
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: DownloadManager-ubuntu-amd64

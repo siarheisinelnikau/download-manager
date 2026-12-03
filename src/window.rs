@@ -1,3 +1,4 @@
+mod placement;
 mod splash;
 mod splash_record;
 
@@ -201,6 +202,34 @@ impl ReviewRoute {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementReview {
+    Main,
+    Settings,
+    SaveLight,
+    SaveDark,
+    Popup,
+    MovePopup,
+}
+
+impl PlacementReview {
+    fn parse(view: &str) -> Option<Self> {
+        match view {
+            "placement-main" => Some(Self::Main),
+            "placement-settings" => Some(Self::Settings),
+            "placement-save-light" => Some(Self::SaveLight),
+            "placement-save-dark" => Some(Self::SaveDark),
+            "placement-popup" => Some(Self::Popup),
+            "placement-move-popup" => Some(Self::MovePopup),
+            _ => None,
+        }
+    }
+
+    fn settings(self) -> bool {
+        matches!(self, Self::Settings | Self::SaveLight | Self::SaveDark)
+    }
+}
+
 pub fn diagnostic_view(view: &str) -> bool {
     matches!(
         view,
@@ -215,6 +244,7 @@ pub fn diagnostic_view(view: &str) -> bool {
             | "splash-still"
             | "splash-record"
     ) || ReviewRoute::parse(view).is_some()
+        || PlacementReview::parse(view).is_some()
 }
 
 struct Diagnostic {
@@ -226,6 +256,8 @@ struct Diagnostic {
     tray: bool,
     splash: Option<SplashReview>,
     review_route: Option<ReviewRoute>,
+    placement_review: Option<PlacementReview>,
+    dark_theme: Option<bool>,
     opening_callback: Option<&'static str>,
     first_present_ms: Option<f64>,
     repeat_open_at: Option<Instant>,
@@ -249,7 +281,14 @@ struct Diagnostic {
 }
 impl Diagnostic {
     fn new(path: PathBuf, view: &str) -> Self {
-        let review_route = ReviewRoute::parse(view);
+        let placement_review = PlacementReview::parse(view);
+        let review_route = ReviewRoute::parse(view).or_else(|| {
+            matches!(
+                placement_review,
+                Some(PlacementReview::Popup | PlacementReview::MovePopup)
+            )
+            .then_some(ReviewRoute::Tray(crate::tray::ReviewAction::Icon))
+        });
         Self {
             new_download: view == "new",
             navigation: view == "navigation",
@@ -261,9 +300,12 @@ impl Diagnostic {
                 "splash" | "splash-record" => Some(SplashReview::Animate),
                 "splash-skip" => Some(SplashReview::Skip),
                 "splash-still" => Some(SplashReview::Still),
-                _ => review_route.map(|_| SplashReview::Animate),
+                _ => (review_route.is_some() || placement_review.is_some())
+                    .then_some(SplashReview::Animate),
             },
             review_route,
+            placement_review,
+            dark_theme: None,
             opening_callback: None,
             first_present_ms: None,
             repeat_open_at: None,
@@ -297,8 +339,14 @@ impl Diagnostic {
     fn advance(&mut self, counters: Counters, window: &Window) -> bool {
         let elapsed = self.started.elapsed().as_secs_f64();
         let cpu = cpu_seconds();
-        let changed =
-            matches!(self.phase, 1 | 4) && counters.since(self.baseline).native_changes > 0;
+        let changed = matches!(self.phase, 1 | 4)
+            && (counters.since(self.baseline).native_changes > 0
+                || (self.phase == 1
+                    && self.idle_retries == 0
+                    && matches!(
+                        self.placement_review,
+                        Some(PlacementReview::SaveLight | PlacementReview::SaveDark)
+                    )));
         let state = if changed {
             PHASES[self.phase].0.replace("_idle", "_native_activity")
         } else {
@@ -338,6 +386,7 @@ impl Diagnostic {
             .filter(|s| {
                 matches!(s["state"].as_str(), Some("visible_idle" | "restored_idle"))
                     && s["counts"]["native_changes"] == 0
+                    && s["visible"] == true
             })
             .collect();
         let required = if self.review_route == Some(ReviewRoute::BackgroundShortcut) {
@@ -360,7 +409,7 @@ impl Diagnostic {
             });
         let report = serde_json::json!({"renderer":RENDERER, "executable":std::env::current_exe()?, "pid":std::process::id(),
             "settings_page":self.settings,"new_download":self.new_download,"navigation":self.navigation,"popup":self.popup,"tray_lifecycle":self.tray,"splash_lifecycle":self.splash.is_some(),"splash_durations_ms":self.splash_durations_ms,"splash_skips":self.splash_skips,"complete":self.phase==PHASES.len(),"idle_hidden_render_gate":gate,"samples":self.samples,"repaint_causes":self.repaint_causes,"native_events":self.native_events,
-            "review_route":self.review_route.map(ReviewRoute::name),"opening_callback":self.opening_callback,
+            "review_route":self.review_route.map(ReviewRoute::name),"opening_callback":self.opening_callback,"dark_theme":self.dark_theme,
             "opening_to_first_present_ms":self.first_present_ms,"repeated_visible_callback":self.repeated_visible_callback,
             "limitations":"No keyboard/mouse automation or GPU telemetry. The disposable diagnostic window is not activated and disables its own cursor hit-testing to isolate idle samples from unrelated pointer movement. Normal input behavior is unchanged. Lifecycle transitions are initiated by the application; perceived stutter still needs user confirmation."});
         std::fs::write(&self.path, serde_json::to_vec_pretty(&report)?)?;
@@ -422,11 +471,9 @@ struct CpuHost {
     settings_compact: bool,
     popup_focused: bool,
     last_popup_dismissed: Option<Instant>,
-    full_geometry: Option<(
-        Option<winit::dpi::PhysicalPosition<i32>>,
-        winit::dpi::PhysicalSize<u32>,
-        bool,
-    )>,
+    placement: placement::Store,
+    placement_due: Option<Instant>,
+    popup_drag_origin: Option<placement::Point>,
     popup_anchor: Option<(f64, f64)>,
     quitting: bool,
     window_theme: Option<winit::window::Theme>,
@@ -490,7 +537,9 @@ impl CpuHost {
             settings_compact: false,
             popup_focused: false,
             last_popup_dismissed: None,
-            full_geometry: None,
+            placement: placement::Store::default(),
+            placement_due: None,
+            popup_drag_origin: None,
             popup_anchor: None,
             quitting: false,
             window_theme: None,
@@ -598,7 +647,45 @@ impl CpuHost {
             self.schedule(Instant::now());
         }
     }
+    fn remember_placement(&mut self) {
+        self.placement_due = None;
+        if !self.placement.enabled() || self.needs_restore() {
+            return;
+        }
+        let Some(window) = &self.window else { return };
+        let observed = placement::observed(window);
+        if self.popup {
+            if let (Some(origin), Some(bounds)) = (self.popup_drag_origin, observed)
+                && bounds.position != origin
+            {
+                self.placement.saved.popup = Some(bounds.position);
+            }
+            return;
+        }
+        let slot = if self.settings_compact {
+            &mut self.placement.saved.settings
+        } else {
+            &mut self.placement.saved.main
+        };
+        if let Some(bounds) = observed {
+            *slot = Some(bounds);
+        } else if window.is_maximized() {
+            *slot = slot.map(placement::NormalBounds::with_maximized);
+        }
+    }
+
+    fn schedule_placement_sample(&mut self) {
+        if self.placement.enabled()
+            && !self.needs_restore()
+            && (!self.popup || self.popup_drag_origin.is_some())
+        {
+            self.placement_due = Some(Instant::now() + Duration::from_millis(220));
+        }
+    }
+
     fn hide_to_tray(&mut self) {
+        self.remember_placement();
+        self.placement.write();
         self.splash = None;
         self.shown = false;
         if self.popup
@@ -613,50 +700,51 @@ impl CpuHost {
             window.set_visible(false);
         }
         self.popup_focused = false;
+        self.popup_drag_origin = None;
         self.deadline = None;
     }
-    fn sync_settings_window(&mut self) {
-        // Fixed-screen review modes already create the requested window size.
-        if self.capture.as_ref().is_some_and(|c| c.settings)
-            || self.diagnostic.as_ref().is_some_and(|d| d.settings)
-        {
-            return;
-        }
-        if self.popup || !self.app.as_ref().is_some_and(|app| app.ready()) {
-            return;
-        }
-        let wanted = self.app.as_ref().unwrap().settings_visible();
-        if wanted == self.settings_compact {
-            return;
-        }
-        let window = self.window.as_ref().unwrap();
-        self.settings_compact = wanted;
-        if wanted {
-            if self.full_geometry.is_none() {
-                self.full_geometry = Some((
-                    window.outer_position().ok(),
-                    window.inner_size(),
-                    window.is_maximized(),
-                ));
-            }
-            window.set_maximized(false);
-            window.set_min_inner_size(Some(LogicalSize::new(560, 440)));
-            let _ = window.request_inner_size(LogicalSize::new(SETTINGS_SIZE.0, SETTINGS_SIZE.1));
+
+    fn restore_surface(&self, window: &Window, anchor: Option<(f64, f64)>) {
+        if self.settings_compact {
+            placement::restore(
+                window,
+                self.placement.saved.settings,
+                (f64::from(SETTINGS_SIZE.0), f64::from(SETTINGS_SIZE.1)),
+                (560., 440.),
+                anchor,
+            );
         } else {
-            window.set_min_inner_size(Some(LogicalSize::new(760, 540)));
-            if let Some((position, size, maximized)) = self.full_geometry.take() {
-                if let Some(position) = position {
-                    window.set_outer_position(position);
-                }
-                let _ = window.request_inner_size(size);
-                window.set_maximized(maximized);
-            } else {
-                let _ = window.request_inner_size(LogicalSize::new(960, 680));
-            }
+            placement::restore(
+                window,
+                self.placement.saved.main,
+                (960., 680.),
+                (760., 540.),
+                None,
+            );
         }
+    }
+
+    fn settings_need_sync(&self) -> bool {
+        !self.popup
+            && !self.capture.as_ref().is_some_and(|c| c.settings)
+            && !self.diagnostic.as_ref().is_some_and(|d| d.settings)
+            && self
+                .app
+                .as_ref()
+                .is_some_and(|app| app.ready() && app.settings_visible() != self.settings_compact)
+    }
+
+    fn sync_settings_window(&mut self) {
+        if !self.settings_need_sync() {
+            return;
+        }
+        self.remember_placement();
+        self.settings_compact = self.app.as_ref().unwrap().settings_visible();
+        self.restore_surface(self.window.as_ref().unwrap(), None);
         self.ctx.memory_mut(|m| m.reset_areas());
         self.schedule(Instant::now());
     }
+
     fn restore_full(&mut self) {
         self.restore_with_anchor(None);
     }
@@ -673,6 +761,14 @@ impl CpuHost {
         if let Some(command) = self.pending_tray_open.take() {
             self.dispatch_tray(event_loop, command);
         } else if self.launch == Launch::Open {
+            if self
+                .diagnostic
+                .as_ref()
+                .and_then(|d| d.placement_review)
+                .is_some_and(PlacementReview::settings)
+            {
+                self.app.as_mut().unwrap().open_settings();
+            }
             self.prepare_opening(Opening::Launch);
             self.restore_full();
         } else if activation {
@@ -742,120 +838,56 @@ impl CpuHost {
         let Some(window) = self.window.clone() else {
             return;
         };
-        // Restore normal geometry before saving it or moving an anchored settings window.
+        let restoring = self.needs_restore();
+        let was_popup = self.popup;
+        let change_surface = self.settings_need_sync();
+        if was_popup || change_surface {
+            self.remember_placement();
+        }
         if window.is_minimized() == Some(true) {
             window.set_minimized(false);
         }
-        if self.popup || (self.settings_compact && !self.app.as_ref().unwrap().settings_visible()) {
+        if was_popup {
             self.popup = false;
-            self.settings_compact = false;
+            self.popup_drag_origin = None;
             window.set_decorations(true);
             window.set_resizable(true);
             window.set_window_level(winit::window::WindowLevel::Normal);
-            window.set_min_inner_size(Some(LogicalSize::new(760, 540)));
             #[cfg(windows)]
             {
                 use winit::platform::windows::WindowExtWindows;
                 window.set_skip_taskbar(false);
             }
-            if let Some((position, size, maximized)) = self.full_geometry.take() {
-                if let Some(position) = position {
-                    window.set_outer_position(position);
-                }
-                let _ = window.request_inner_size(size);
-                window.set_maximized(maximized);
-            }
+        }
+        if was_popup || change_surface {
+            self.settings_compact = self.app.as_ref().unwrap().settings_visible();
             self.ctx.memory_mut(|m| m.reset_areas());
         }
-        self.occluded = false;
-        self.sync_settings_window();
-        if let Some(anchor) = settings_anchor
-            && self.app.as_ref().unwrap().settings_visible()
-        {
-            self.place_settings_near(anchor);
+        if restoring || was_popup || change_surface {
+            self.restore_surface(&window, settings_anchor);
         }
+        self.occluded = false;
         self.shown = true;
         window.set_visible(true);
         if self.diagnostic.is_none() {
             window.focus_window();
         }
+        self.schedule_placement_sample();
         self.schedule(Instant::now());
     }
-    fn place_settings_near(&self, anchor: (f64, f64)) {
-        let Some(window) = &self.window else {
-            return;
-        };
-        let work = crate::tray::work_area(anchor).unwrap_or((0., 0., 1920., 1080.));
-        // Move onto the tray's monitor before reading its DPI and native frame size.
-        let outer = window.outer_size();
-        let (x, y) =
-            crate::tray::popup_origin(anchor, (outer.width as f64, outer.height as f64), work);
-        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
-        let scale = window.scale_factor();
-        let outer = window.outer_size();
-        let inner = window.inner_size();
-        let frame = (
-            outer.width.saturating_sub(inner.width),
-            outer.height.saturating_sub(inner.height),
-        );
-        let width = 620f64.min(((work.2 - work.0 - 16. - frame.0 as f64) / scale).max(1.));
-        let height = 560f64.min(((work.3 - work.1 - 16. - frame.1 as f64) / scale).max(1.));
-        window.set_min_inner_size(Some(LogicalSize::new(
-            560f64.min(width),
-            440f64.min(height),
-        )));
-        let size = LogicalSize::new(width, height).to_physical::<u32>(scale);
-        let _ = window.request_inner_size(size);
-        let (x, y) = crate::tray::popup_origin(
-            anchor,
-            (
-                (size.width + frame.0) as f64,
-                (size.height + frame.1) as f64,
-            ),
-            work,
-        );
-        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
-    }
+
     fn place_popup(&self) {
         let (Some(window), Some(anchor)) = (&self.window, self.popup_anchor) else {
             return;
         };
-        let work = Self::popup_work_area(window, anchor);
-        let scale = window.scale_factor();
-        let wanted = self.app.as_ref().unwrap().popup_size();
-        let width = (wanted.0 as f64)
-            .min((work.2 - work.0 - 16.) / scale)
-            .max(240.);
-        let height = (wanted.1 as f64)
-            .min((work.3 - work.1 - 16.) / scale)
-            .max(220.);
-        let size = LogicalSize::new(width, height).to_physical::<u32>(scale);
-        if window.inner_size() != size {
-            let _ = window.request_inner_size(size);
-        }
-        let (x, y) =
-            crate::tray::popup_origin(anchor, (size.width as f64, size.height as f64), work);
-        let position = winit::dpi::PhysicalPosition::new(x, y);
-        if window.outer_position().ok() != Some(position) {
-            window.set_outer_position(position);
-        }
+        placement::place_popup(
+            window,
+            self.placement.saved.popup,
+            anchor,
+            self.app.as_ref().unwrap().popup_size(),
+        );
     }
-    fn popup_work_area(window: &Window, anchor: (f64, f64)) -> (f64, f64, f64, f64) {
-        crate::tray::work_area(anchor)
-            .or_else(|| {
-                window.available_monitors().find_map(|monitor| {
-                    let position = monitor.position();
-                    let size = monitor.size();
-                    let left = position.x as f64;
-                    let top = position.y as f64;
-                    let right = left + size.width as f64;
-                    let bottom = top + size.height as f64;
-                    (anchor.0 >= left && anchor.0 < right && anchor.1 >= top && anchor.1 < bottom)
-                        .then_some((left, top, right, bottom))
-                })
-            })
-            .unwrap_or((0., 0., 1920., 1080.))
-    }
+
     fn toggle_popup(&mut self, anchor: (f64, f64)) {
         // Windows can dismiss the popup on focus loss before delivering the icon's mouse-up.
         if self.popup
@@ -875,16 +907,13 @@ impl CpuHost {
         let Some(window) = self.window.clone() else {
             return;
         };
-        if !self.popup && self.full_geometry.is_none() {
-            let mut size = window.inner_size();
-            if size.width < 760 || size.height < 540 {
-                size = winit::dpi::PhysicalSize::new(960, 680);
-            }
-            self.full_geometry = Some((window.outer_position().ok(), size, window.is_maximized()));
+        if !self.popup {
+            self.remember_placement();
         }
         self.popup = true;
         self.settings_compact = false;
         self.popup_focused = false;
+        self.popup_drag_origin = None;
         self.popup_anchor = Some(anchor);
         window.set_maximized(false);
         window.set_minimized(false);
@@ -897,16 +926,7 @@ impl CpuHost {
             use winit::platform::windows::WindowExtWindows;
             window.set_skip_taskbar(true);
         }
-        let (width, height) = self.app.as_ref().unwrap().popup_size();
-        let work = Self::popup_work_area(&window, anchor);
-        let scale = window.scale_factor();
-        let width = (width as f64)
-            .min((work.2 - work.0 - 16.) / scale)
-            .max(240.);
-        let height = (height as f64)
-            .min((work.3 - work.1 - 16.) / scale)
-            .max(220.);
-        let _ = window.request_inner_size(LogicalSize::new(width, height));
+        self.place_popup();
         if reopening {
             self.prepare_opening(Opening::Tray);
         } else {
@@ -914,7 +934,6 @@ impl CpuHost {
         }
         self.shown = true;
         window.set_visible(true);
-        self.place_popup();
         if self.diagnostic.is_none() {
             window.focus_window();
         }
@@ -965,6 +984,32 @@ impl CpuHost {
             } else {
                 d.repeated_visible_callback = true;
             }
+        }
+    }
+
+    fn review_placement_transition(&mut self, phase: usize, review: Option<PlacementReview>) {
+        use download_manager::model::Theme;
+        match (phase, review) {
+            (1, Some(PlacementReview::SaveLight)) => {
+                self.app.as_mut().unwrap().review_save_theme(Theme::Light);
+            }
+            (1, Some(PlacementReview::SaveDark)) => {
+                self.app.as_mut().unwrap().review_save_theme(Theme::Dark);
+            }
+            (4, Some(PlacementReview::MovePopup)) => {
+                let window = self.window.as_ref().unwrap();
+                if let Ok(position) = window.outer_position()
+                    && let Some(monitor) = window.current_monitor()
+                {
+                    let center = monitor.position();
+                    self.popup_drag_origin = Some((position.x, position.y));
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                        center.x + 68,
+                        center.y + 92,
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1063,6 +1108,8 @@ impl CpuHost {
                 .unwrap()
                 .command(download_manager::manager::Command::ResumeAll),
             T::Quit => {
+                self.remember_placement();
+                self.placement.write();
                 self.quitting = true;
                 if self.app.as_mut().unwrap().request_close() {
                     event_loop.exit();
@@ -1245,6 +1292,7 @@ impl CpuHost {
             self.window_theme = Some(native_theme);
         }
         if let Some(d) = &mut self.diagnostic {
+            d.dark_theme = Some(native_theme == winit::window::Theme::Dark);
             for cause in self.ctx.repaint_causes() {
                 *d.repaint_causes.entry(cause.to_string()).or_default() += 1;
             }
@@ -1384,6 +1432,15 @@ impl CpuHost {
             {
                 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
                 self.schedule((start + FRAME_INTERVAL).max(Instant::now()));
+            }
+        }
+        if self.popup && self.app.as_mut().unwrap().take_popup_drag() {
+            let window = self.window.as_ref().unwrap();
+            let origin = window.outer_position().ok().map(|pos| (pos.x, pos.y));
+            if let Err(error) = window.drag_window() {
+                eprintln!("Cannot move the quick downloads panel: {error}");
+            } else {
+                self.popup_drag_origin = origin;
             }
         }
         if let Some(action) = popup_action {
@@ -1565,6 +1622,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
             &event,
             WindowEvent::Focused(_)
                 | WindowEvent::Resized(_)
+                | WindowEvent::Moved(_)
                 | WindowEvent::CursorMoved { .. }
                 | WindowEvent::KeyboardInput { .. }
                 | WindowEvent::MouseInput { .. }
@@ -1578,6 +1636,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 WindowEvent::CursorMoved { .. } => "CursorMoved",
                 WindowEvent::Focused(_) => "Focused",
                 WindowEvent::Resized(_) => "Resized",
+                WindowEvent::Moved(_) => "Moved",
                 WindowEvent::Ime(_) => "Ime",
                 WindowEvent::Occluded(_) => "Occluded",
                 WindowEvent::CloseRequested => "Close",
@@ -1627,10 +1686,12 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                     self.schedule(Instant::now());
                 }
             }
+            WindowEvent::Moved(_) => self.schedule_placement_sample(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                if self.popup {
+                if self.popup && self.popup_drag_origin.is_none() {
                     self.place_popup();
                 }
+                self.schedule_placement_sample();
                 self.schedule(Instant::now())
             }
             _ if response.repaint => self.schedule(Instant::now()),
@@ -1675,7 +1736,11 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                     (1, 2) => self.hide_to_tray(),
                     (2, 3) => {
                         let route = d.review_route;
-                        self.exercise_opening(event_loop, route);
+                        if d.placement_review.is_some_and(PlacementReview::settings) {
+                            self.restore_full();
+                        } else {
+                            self.exercise_opening(event_loop, route);
+                        }
                         if matches!(
                             route,
                             Some(
@@ -1690,6 +1755,13 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                     }
                     _ => {}
                 }
+            }
+            let (phase, review) = {
+                let d = self.diagnostic.as_ref().unwrap();
+                (d.phase, d.placement_review)
+            };
+            if phase != old_phase {
+                self.review_placement_transition(phase, review);
             }
             if self.diagnostic.as_ref().is_some_and(|d| d.navigation) {
                 let phase = self.diagnostic.as_ref().unwrap().phase;
@@ -1762,6 +1834,9 @@ impl ApplicationHandler<UserEvent> for CpuHost {
             let route = d.review_route;
             self.exercise_opening(event_loop, route);
         }
+        if self.placement_due.is_some_and(|deadline| deadline <= now) {
+            self.remember_placement();
+        }
         if self.deadline.is_some_and(|t| t <= now) {
             self.deadline = None;
             if !self.hidden() {
@@ -1770,6 +1845,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
         }
         let next = [
             self.deadline,
+            self.placement_due,
             self.capture.as_ref().and_then(|c| c.deadline),
             self.diagnostic.as_ref().and_then(|d| d.next),
             self.diagnostic.as_ref().and_then(|d| d.repeat_open_at),
@@ -1827,11 +1903,12 @@ fn run_mode(
         && host
             .diagnostic
             .as_ref()
-            .is_none_or(|d| d.tray || d.review_route.is_some())
+            .is_none_or(|d| d.tray || d.review_route.is_some() || d.placement_review.is_some())
     {
+        let directory = download_manager::storage::data_directory()?;
         let proxy = event_loop.create_proxy();
         match crate::instance::acquire(
-            &download_manager::storage::data_directory()?,
+            &directory,
             Arc::new(move || {
                 let _ = proxy.send_event(UserEvent::Activate);
             }),
@@ -1840,12 +1917,20 @@ fn run_mode(
             crate::instance::Acquisition::Activated => return Ok(()),
             crate::instance::Acquisition::Primary(instance) => host.instance = Some(instance),
         }
+        if host
+            .diagnostic
+            .as_ref()
+            .is_none_or(|d| d.placement_review.is_some())
+        {
+            host.placement = placement::Store::open(directory);
+        }
     }
     if let Some(size) = size {
         host.size = size;
         host.explicit_review_size = true;
     }
     event_loop.run_app(&mut host)?;
+    host.placement.write();
     let tray_created = host.tray_available();
     let tray_window = host.tray.as_ref().and_then(|t| t.native_window());
     drop(host.tray.take());

@@ -1,3 +1,12 @@
+# DownloadManager v0.4.10
+
+The opening animation now follows the saved Dark or Light theme from its first frame. Dark is the default for new profiles and profiles with no saved theme.
+
+- The queue and Settings remember separate window sizes and positions across restarts. Windows on disconnected displays are brought into a reachable monitor work area.
+- Drag the title and grip in the quick downloads panel to move it. The panel remembers where you put it and opens near the tray icon on first use.
+
+[Changes since v0.4.9](https://github.com/siarheisinelnikau/download-manager/compare/v0.4.9...v0.4.10)
+
 # DownloadManager v0.4.9
 
 Three large document pieces now sweep into view and assemble into a single file. The finished document flies into the first visible download card or onto the empty queue's illustration as the real window appears.

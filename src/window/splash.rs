@@ -8,10 +8,6 @@ use std::time::{Duration, Instant};
 const DURATION: Duration = Duration::from_millis(1930);
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 const HANDOFF: f32 = 0.72;
-const INK: Color32 = Color32::from_rgb(10, 17, 36);
-const GLOW: Color32 = Color32::from_rgb(27, 55, 111);
-const ICE: Color32 = Color32::from_rgb(232, 241, 255);
-const SOFT_BLUE: Color32 = Color32::from_rgb(161, 188, 233);
 const ART: &[u8] = include_bytes!("assets/download-assembly.png");
 const ATLAS: Vec2 = vec2(578., 390.);
 const SLICES: [(Pos2, Vec2); 3] = [
@@ -20,6 +16,38 @@ const SLICES: [(Pos2, Vec2); 3] = [
     (pos2(2., 262.), vec2(286., 126.)),
 ];
 const FILE: (Pos2, Vec2) = (pos2(292., 2.), vec2(284., 352.));
+
+#[derive(Clone, Copy)]
+struct Colors {
+    background: Color32,
+    glow: Color32,
+    ink: Color32,
+    quiet: Color32,
+    trail: Color32,
+}
+
+impl Colors {
+    fn from_context(ctx: &egui::Context) -> Self {
+        let palette = crate::theme::palette(ctx);
+        if ctx.style().visuals.dark_mode {
+            Self {
+                background: Color32::from_rgb(10, 17, 36),
+                glow: Color32::from_rgb(27, 55, 111),
+                ink: Color32::from_rgb(232, 241, 255),
+                quiet: Color32::from_rgb(161, 188, 233),
+                trail: Color32::from_rgb(161, 188, 233),
+            }
+        } else {
+            Self {
+                background: palette.background,
+                glow: palette.selection,
+                ink: palette.ink,
+                quiet: palette.muted,
+                trail: palette.accent,
+            }
+        }
+    }
+}
 
 pub(super) struct Splash {
     started: Option<Instant>,
@@ -147,6 +175,7 @@ pub(super) fn paint(
     scene: Scene,
 ) {
     let rect = ctx.content_rect();
+    let colors = Colors::from_context(ctx);
     let t = scene.progress;
     let compact = rect.width() < 580.;
     let at = |x, y| rect.min + rect.size() * vec2(x, y);
@@ -168,8 +197,15 @@ pub(super) fn paint(
         ))
         .with_clip_rect(rect);
     if cover > 0. {
-        backdrop(&painter, rect, center, cover);
-        captions(&painter, rect, compact, labels, cover);
+        backdrop(&painter, rect, center, colors, cover);
+        captions(
+            &painter,
+            rect,
+            compact,
+            labels,
+            colors,
+            1. - smooth(segment(t, HANDOFF - 0.02, 0.83)),
+        );
     }
 
     let Some(art) = art else { return };
@@ -195,7 +231,15 @@ pub(super) fn paint(
             let angle = [-0.62, 0.52, -0.84][index] * (1. - smooth(q));
             let head = cubic(path, finish, q);
             let slice_width = width * egui::lerp(0.55..=1., smooth(q));
-            ribbon(&painter, path, finish, q, (1. - seal) * cover, width);
+            ribbon(
+                &painter,
+                path,
+                finish,
+                q,
+                (1. - seal) * cover,
+                width,
+                colors.trail,
+            );
             sprite(
                 &painter,
                 art,
@@ -229,12 +273,20 @@ pub(super) fn paint(
                 painter.circle_stroke(
                     center,
                     radius,
-                    Stroke::new(1.6_f32, SOFT_BLUE.gamma_multiply(strength * (1. - p))),
+                    Stroke::new(1.6_f32, colors.trail.gamma_multiply(strength * (1. - p))),
                 );
             }
         }
         if fly > 0. && opacity > 0. {
-            ribbon(&painter, path, target, fly, opacity * 0.64, size);
+            ribbon(
+                &painter,
+                path,
+                target,
+                fly,
+                opacity * 0.64,
+                size,
+                colors.trail,
+            );
         }
         sprite(
             &painter,
@@ -249,14 +301,17 @@ pub(super) fn paint(
             painter.rect_stroke(
                 target.expand(6. * echo),
                 9.,
-                Stroke::new(1.5_f32, SOFT_BLUE.gamma_multiply(0.8 * echo * (1. - echo))),
+                Stroke::new(
+                    1.5_f32,
+                    colors.trail.gamma_multiply(0.8 * echo * (1. - echo)),
+                ),
                 egui::StrokeKind::Outside,
             );
         }
     }
 }
 
-fn backdrop(painter: &Painter, rect: Rect, center: Pos2, opacity: f32) {
+fn backdrop(painter: &Painter, rect: Rect, center: Pos2, colors: Colors, opacity: f32) {
     let mut mesh = Mesh::default();
     let positions = [
         rect.left_top(),
@@ -266,7 +321,11 @@ fn backdrop(painter: &Painter, rect: Rect, center: Pos2, opacity: f32) {
         center,
     ];
     for (index, point) in positions.into_iter().enumerate() {
-        let color = if index == 4 { GLOW } else { INK };
+        let color = if index == 4 {
+            colors.glow
+        } else {
+            colors.background
+        };
         mesh.colored_vertex(point, color.gamma_multiply(opacity));
     }
     mesh.indices.extend([0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4]);
@@ -276,12 +335,19 @@ fn backdrop(painter: &Painter, rect: Rect, center: Pos2, opacity: f32) {
     for index in 0..15 {
         let x = rect.left() + rect.width() * (0.08 + index as f32 * 0.06);
         for y in [rect.top() + 16., rect.bottom() - 16.] {
-            painter.circle_filled(pos2(x, y), 1.1, SOFT_BLUE.gamma_multiply(0.19 * opacity));
+            painter.circle_filled(pos2(x, y), 1.1, colors.trail.gamma_multiply(0.19 * opacity));
         }
     }
 }
 
-fn captions(painter: &Painter, rect: Rect, compact: bool, labels: (&str, &str), cover: f32) {
+fn captions(
+    painter: &Painter,
+    rect: Rect,
+    compact: bool,
+    labels: (&str, &str),
+    colors: Colors,
+    cover: f32,
+) {
     let x = rect.left() + if compact { 22. } else { rect.width() * 0.078 };
     let y = if compact {
         rect.top() + 23.
@@ -294,21 +360,21 @@ fn captions(painter: &Painter, rect: Rect, compact: bool, labels: (&str, &str), 
         Align2::LEFT_TOP,
         "DownloadManager",
         font(if compact { 12. } else { 15. }),
-        SOFT_BLUE.gamma_multiply(cover),
+        colors.quiet.gamma_multiply(cover),
     );
     painter.text(
         pos2(x, y + if compact { 17. } else { 25. }),
         Align2::LEFT_TOP,
         labels.0,
         font(if compact { 26. } else { 43. }),
-        ICE.gamma_multiply(cover),
+        colors.ink.gamma_multiply(cover),
     );
     painter.text(
         pos2(x, rect.bottom() - if compact { 21. } else { 35. }),
         Align2::LEFT_BOTTOM,
         labels.1,
         FontId::proportional(if compact { 11. } else { 13. }),
-        SOFT_BLUE.gamma_multiply(cover),
+        colors.quiet.gamma_multiply(cover),
     );
 }
 
@@ -345,7 +411,15 @@ fn sprite(
     painter.add(Shape::mesh(mesh));
 }
 
-fn ribbon(painter: &Painter, path: [Pos2; 3], end: Pos2, head: f32, opacity: f32, width: f32) {
+fn ribbon(
+    painter: &Painter,
+    path: [Pos2; 3],
+    end: Pos2,
+    head: f32,
+    opacity: f32,
+    width: f32,
+    color: Color32,
+) {
     for lead in [-0.20, -0.09, 0.04] {
         let tail = (head + lead - 0.31).max(0.);
         let tip = (head + lead).clamp(0., 1.);
@@ -361,7 +435,7 @@ fn ribbon(painter: &Painter, path: [Pos2; 3], end: Pos2, head: f32, opacity: f32
             points,
             Stroke::new(
                 (width * 0.012).clamp(1.0, 3.2),
-                SOFT_BLUE.gamma_multiply(opacity * 0.32),
+                color.gamma_multiply(opacity * 0.32),
             ),
         ));
     }

@@ -22,6 +22,7 @@ pub struct App {
     transfer_motion: std::collections::HashMap<u64, Motion>,
     transfer_animating: bool,
     popup_bounds: Option<(egui::Rect, egui::Rect)>,
+    popup_drag: bool,
     opening_target: Option<egui::Rect>,
     icon: egui::TextureHandle,
     applied_theme: Theme,
@@ -64,6 +65,7 @@ impl App {
         };
         Self {
             popup_bounds: None,
+            popup_drag: false,
             opening_target: None,
             transfer_motion: Default::default(),
             transfer_animating: false,
@@ -210,6 +212,15 @@ impl App {
         visible
     }
 
+    pub fn review_save_theme(&mut self, theme: Theme) {
+        self.settings.theme = theme;
+        self.saved_settings = self.send(Command::Settings(self.settings.clone()));
+    }
+
+    pub fn take_popup_drag(&mut self) -> bool {
+        std::mem::take(&mut self.popup_drag)
+    }
+
     pub fn popup(&mut self, ctx: &egui::Context) -> Option<crate::tray::Command> {
         self.popup_bounds = None;
         let snapshot = self.snapshot();
@@ -231,8 +242,33 @@ impl App {
             .show(ctx, |ui| {
                 let bounds = ui.max_rect();
                 ui.horizontal(|ui| {
-                    ui.add(egui::Image::new(&self.icon).fit_to_exact_size(Vec2::splat(24.)));
-                    ui.label(title(language.text("Downloads"), 18.));
+                    let heading = ui
+                        .horizontal(|ui| {
+                            ui.add(
+                                egui::Image::new(&self.icon).fit_to_exact_size(Vec2::splat(24.)),
+                            );
+                            ui.label(title(language.text("Downloads"), 18.));
+                            let (handle, _) =
+                                ui.allocate_exact_size(egui::vec2(16., 18.), egui::Sense::hover());
+                            for y in [-4., 0., 4.] {
+                                for x in [-2., 2.] {
+                                    ui.painter().circle_filled(
+                                        handle.center() + egui::vec2(x, y),
+                                        1.0,
+                                        colors.muted,
+                                    );
+                                }
+                            }
+                        })
+                        .response;
+                    let grip = ui
+                        .interact(
+                            heading.rect,
+                            ui.id().with("drag-downloads-panel"),
+                            egui::Sense::drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    self.popup_drag |= grip.drag_started_by(egui::PointerButton::Primary);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, Glyph::Close, language.text("Close popup · Esc"))
                             .clicked()
