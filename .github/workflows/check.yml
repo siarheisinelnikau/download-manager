@@ -76,7 +76,7 @@ jobs:
           durations = report["splash_durations_ms"]
           assert len(durations) == 2, report
           if sys.argv[2] == "true":
-              assert all(1600 <= duration <= 2200 for duration in durations), report
+              assert all(1500 <= duration <= 2100 for duration in durations), report
           else:
               assert all(duration < 180 for duration in durations), report
           PY

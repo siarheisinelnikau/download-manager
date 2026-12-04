@@ -465,7 +465,6 @@ struct CpuHost {
     activation_pending: bool,
     pending_tray_open: Option<crate::tray::Command>,
     splash: Option<splash::Splash>,
-    splash_art: Option<egui::TextureHandle>,
     popup: bool,
     review_callback_at: Option<Instant>,
     settings_compact: bool,
@@ -484,9 +483,13 @@ struct CpuHost {
     ctx: egui::Context,
     app: Option<crate::ui::App>,
     raster: EguiSoftwareRender,
+    raster_cached: bool,
+    splash_backdrop: Option<splash::Backdrop>,
     deadline: Option<Instant>,
     dirty: bool,
     shown: bool,
+    /// The window stays cloaked until its first frame reaches the compositor.
+    cloaked: bool,
     occluded: bool,
     retained: Vec<u32>,
     retained_size: (u32, u32),
@@ -531,7 +534,6 @@ impl CpuHost {
             activation_pending: false,
             pending_tray_open: None,
             splash: None,
-            splash_art: None,
             popup: false,
             review_callback_at: None,
             settings_compact: false,
@@ -550,9 +552,12 @@ impl CpuHost {
             ctx,
             app: None,
             raster: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+            raster_cached: true,
+            splash_backdrop: None,
             deadline: None,
             dirty: true,
             shown: true,
+            cloaked: false,
             occluded: false,
             retained: Vec::new(),
             retained_size: (0, 0),
@@ -571,6 +576,29 @@ impl CpuHost {
                 .window
                 .as_ref()
                 .is_some_and(|w| w.is_minimized() == Some(true) || w.is_visible() == Some(false))
+    }
+
+    /// Shows a hidden window cloaked until its next frame is presented. Windows would otherwise
+    /// show the unpainted (white) client area or a stale frame first.
+    fn show_window(&mut self, window: &Window) {
+        #[cfg(windows)]
+        if !self.cloaked && window.is_visible() != Some(true) {
+            self.cloaked = set_cloak(window, true);
+        }
+        window.set_visible(true);
+    }
+
+    /// Uncloaks the window once the compositor has its first frame.
+    fn reveal(&mut self) {
+        if !std::mem::take(&mut self.cloaked) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(window) = &self.window {
+            // SAFETY: DwmFlush has no arguments or preconditions.
+            unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+            set_cloak(window, false);
+        }
     }
 
     fn hidden(&self) -> bool {
@@ -832,6 +860,49 @@ impl CpuHost {
             .as_ref()
             .is_some_and(|d| d.splash == Some(SplashReview::Still));
         self.splash = Some(splash::Splash::new(animated && !force_still));
+        self.warm_up();
+    }
+
+    /// Lays the application out once while the splash is starting, without showing it, so the
+    /// first frame of the iris does not stall on fonts and layout the opening never needed.
+    fn warm_up(&mut self) {
+        let (Some(window), Some(input), Some(app)) = (&self.window, &mut self.input, &mut self.app)
+        else {
+            return;
+        };
+        let popup = self.popup;
+        egui_winit::update_viewport_info(
+            input
+                .egui_input_mut()
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default(),
+            &self.ctx,
+            window,
+            false,
+        );
+        let output = self.ctx.run(input.take_egui_input(window), |ctx| {
+            if popup {
+                app.popup(ctx);
+            } else {
+                app.update(ctx);
+            }
+        });
+        // The shapes are dropped; the renderer takes the font atlas they filled now, and the
+        // backdrop is rendered, so the first visible frame is as quick as any other.
+        self.raster.render(
+            &mut BufferMutRef::new(&mut [[0; 4]], 1, 1),
+            &[],
+            &output.textures_delta,
+            output.pixels_per_point,
+        );
+        let size = window.inner_size();
+        splash::Backdrop::prepare(
+            &mut self.splash_backdrop,
+            (size.width as usize, size.height as usize),
+            output.pixels_per_point,
+            self.ctx.style().visuals.dark_mode,
+        );
     }
 
     fn restore_with_anchor(&mut self, settings_anchor: Option<(f64, f64)>) {
@@ -868,7 +939,7 @@ impl CpuHost {
         }
         self.occluded = false;
         self.shown = true;
-        window.set_visible(true);
+        self.show_window(&window);
         if self.diagnostic.is_none() {
             window.focus_window();
         }
@@ -933,7 +1004,7 @@ impl CpuHost {
             self.splash = None;
         }
         self.shown = true;
-        window.set_visible(true);
+        self.show_window(&window);
         if self.diagnostic.is_none() {
             window.focus_window();
         }
@@ -1147,6 +1218,7 @@ impl CpuHost {
             let mut buffer = surface.buffer_mut()?;
             buffer.copy_from_slice(&self.retained);
             buffer.present()?;
+            self.reveal();
             self.counters.presents += 1;
             return Ok(());
         }
@@ -1219,7 +1291,7 @@ impl CpuHost {
             .cloned()
             .unwrap_or_default();
         let mut popup_action = None;
-        if self.splash.is_some() {
+        if let Some(opening) = &mut self.splash {
             if let Some(d) = self.diagnostic.as_ref().filter(|d| {
                 d.splash == Some(SplashReview::Skip)
                     && d.splash_started
@@ -1243,10 +1315,12 @@ impl CpuHost {
                 };
                 raw.events.push(event);
             }
+            // Input runs the ending at once; the opening never starts it twice.
             if raw.events.iter().any(splash::dismisses) {
-                self.splash = None;
                 raw.events.retain(|event| !splash::consumes(event));
-                if let Some(d) = &mut self.diagnostic {
+                if opening.dismiss(start)
+                    && let Some(d) = &mut self.diagnostic
+                {
                     d.splash_skips += 1;
                 }
             }
@@ -1260,12 +1334,6 @@ impl CpuHost {
             .as_ref()
             .and_then(|capture| capture.splash)
             .or_else(|| splash_frame.map(|(scene, _)| scene));
-        if scene.is_some()
-            && self.splash_art.is_none()
-            && let Ok(image) = splash::decode_art()
-        {
-            self.splash_art = Some(splash::artwork(&self.ctx, image));
-        }
         let output = self.ctx.run(raw, |ctx| {
             let app = self.app.as_mut().unwrap();
             if scene.is_none_or(splash::Scene::shows_app) {
@@ -1276,9 +1344,8 @@ impl CpuHost {
                 }
             }
             if let Some(scene) = scene {
-                let labels = app.splash_labels(ctx);
-                let destination = scene.shows_app().then(|| app.opening_target()).flatten();
-                splash::paint(ctx, self.splash_art.as_ref(), labels, destination, scene);
+                let caption = app.splash_caption(ctx);
+                splash::paint(ctx, caption, scene);
             }
         });
         let ui_end = Instant::now();
@@ -1330,7 +1397,27 @@ impl CpuHost {
         let surface = self.surface.as_mut().unwrap();
         surface.resize(width, height)?;
         let mut buffer = surface.buffer_mut()?;
-        buffer.fill(0x00f4f6fa);
+        if let Some(scene) = scene {
+            splash::Backdrop::prepare(
+                &mut self.splash_backdrop,
+                (size.width as usize, size.height as usize),
+                output.pixels_per_point,
+                native_theme == winit::window::Theme::Dark,
+            )
+            .paint(&mut buffer, scene);
+        } else {
+            self.splash_backdrop = None;
+            buffer.fill(0x00f4f6fa);
+        }
+        // Every splash frame is new, so the renderer's primitive cache would only add work.
+        if self.raster_cached != scene.is_none() {
+            self.raster_cached = scene.is_none();
+            let raster = std::mem::replace(
+                &mut self.raster,
+                EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+            );
+            self.raster = raster.with_caching(self.raster_cached);
+        }
         let pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut buffer);
         self.raster.render(
             &mut BufferMutRef::new(pixels, size.width as usize, size.height as usize),
@@ -1347,6 +1434,7 @@ impl CpuHost {
         self.retained.extend_from_slice(&buffer);
         self.retained_size = (size.width, size.height);
         buffer.present()?;
+        self.reveal();
         self.counters.presents += 1;
         if scene.is_some() {
             self.counters.splash_presents += 1;
@@ -1453,6 +1541,30 @@ impl CpuHost {
         Ok(())
     }
 }
+#[cfg(windows)]
+fn set_cloak(window: &Window, cloaked: bool) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let value = i32::from(cloaked);
+    // SAFETY: The window lives on this thread through the call, and the attribute reads a
+    // Win32 BOOL from `value` only during it.
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as _,
+            DWMWA_CLOAK as u32,
+            (&raw const value).cast(),
+            size_of_val(&value) as u32,
+        ) >= 0
+    }
+}
+
 impl ApplicationHandler<UserEvent> for CpuHost {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -1464,7 +1576,7 @@ impl ApplicationHandler<UserEvent> for CpuHost {
                 event_loop.create_window(
                     Window::default_attributes()
                         .with_active(self.diagnostic.is_none() && self.launch != Launch::Background)
-                        .with_visible(self.shown)
+                        .with_visible(false)
                         .with_title("DownloadManager")
                         .with_theme(Some(winit::window::Theme::Dark))
                         .with_window_icon(Some(icon.clone()))
@@ -1491,6 +1603,9 @@ impl ApplicationHandler<UserEvent> for CpuHost {
             {
                 use winit::platform::windows::WindowExtWindows;
                 window.set_taskbar_icon(Some(icon));
+            }
+            if self.shown {
+                self.show_window(&window);
             }
             if self.diagnostic.is_some() {
                 window.set_cursor_hittest(false)?;

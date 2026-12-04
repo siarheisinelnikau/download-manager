@@ -92,7 +92,7 @@ pub fn icon_button(ui: &mut Ui, icon: Glyph, label: &str) -> Response {
     response.on_hover_text(label)
 }
 
-pub fn file_icon(ui: &mut Ui, filename: &str, size: f32) -> egui::Rect {
+pub fn file_icon(ui: &mut Ui, filename: &str, size: f32) {
     let colors = palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     ui.painter().rect_filled(rect, 9., colors.badge);
@@ -128,7 +128,6 @@ pub fn file_icon(ui: &mut Ui, filename: &str, size: f32) -> egui::Rect {
         egui::FontId::new(8.5 * s, egui::FontFamily::Name("semibold".into())),
         colors.accent,
     );
-    rect
 }
 
 pub fn badge(ui: &mut Ui, text: &str, foreground: Color32, background: Color32) {

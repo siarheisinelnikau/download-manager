@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-// The standard opening takes about 60 frames. Bound memory and capture time even
+// The standard opening takes about 105 frames. Bound memory and capture time even
 // if the host requests extra redraws.
 const FRAME_LIMIT: usize = 128;
 

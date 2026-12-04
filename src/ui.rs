@@ -23,7 +23,6 @@ pub struct App {
     transfer_animating: bool,
     popup_bounds: Option<(egui::Rect, egui::Rect)>,
     popup_drag: bool,
-    opening_target: Option<egui::Rect>,
     icon: egui::TextureHandle,
     applied_theme: Theme,
     applied_language: Language,
@@ -66,7 +65,6 @@ impl App {
         Self {
             popup_bounds: None,
             popup_drag: false,
-            opening_target: None,
             transfer_motion: Default::default(),
             transfer_animating: false,
             icon,
@@ -119,23 +117,11 @@ impl App {
         self.startup_error.is_some() || self.snapshot().fatal.is_some()
     }
 
-    pub fn splash_labels(&mut self, ctx: &egui::Context) -> (&'static str, &'static str) {
+    /// The opening's tagline, after the saved theme and language apply to its first frame.
+    pub fn splash_caption(&mut self, ctx: &egui::Context) -> &'static str {
         let snapshot = self.snapshot();
         self.sync_theme(ctx, &snapshot);
-        (
-            self.applied_language.text("Downloads"),
-            self.applied_language.text("Click or press a key to skip"),
-        )
-    }
-
-    pub fn opening_target(&self) -> Option<egui::Rect> {
-        self.opening_target.filter(|_| !self.add_open)
-    }
-
-    fn set_opening_target(&mut self, ui: &egui::Ui, icon: egui::Rect) {
-        if self.opening_target.is_none() && ui.clip_rect().contains(icon.center()) {
-            self.opening_target = Some(icon);
-        }
+        self.applied_language.text("Ready when you are")
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -189,7 +175,6 @@ impl App {
 
     fn begin_transfer_frame(&mut self, snapshot: &Snapshot) {
         self.transfer_animating = false;
-        self.opening_target = None;
         self.transfer_motion
             .retain(|id, _| snapshot.speed_history.contains_key(id));
     }
@@ -336,8 +321,7 @@ impl App {
                         if jobs.is_empty() {
                             ui.add_space(12.);
                             ui.horizontal(|ui| {
-                                let icon = file_icon(ui, "download", 40.);
-                                self.set_opening_target(ui, icon);
+                                file_icon(ui, "download", 40.);
                                 ui.vertical(|ui| {
                                     ui.label(title(language.text("Nothing in the queue"), 15.));
                                     small(ui, language.text("Use + to add your next download."));
@@ -353,8 +337,7 @@ impl App {
                                 .unwrap_or_default()
                                 .to_string_lossy();
                             ui.horizontal(|ui| {
-                                let icon = file_icon(ui, &filename, 36.);
-                                self.set_opening_target(ui, icon);
+                                file_icon(ui, &filename, 36.);
                                 ui.allocate_ui_with_layout(
                                     egui::vec2((ui.available_width() - 84.).max(100.), 40.),
                                     egui::Layout::top_down(egui::Align::Min),
@@ -761,8 +744,7 @@ impl App {
                 egui::vec2(ui.available_width(), 52.),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    let icon = file_icon(ui, &filename, 44.);
-                    self.set_opening_target(ui, icon);
+                    file_icon(ui, &filename, 44.);
                     ui.add_space(2.);
                     let action_width = if job.status == Status::Completed {
                         160.
@@ -1187,7 +1169,6 @@ impl App {
                         empty.add_space(((available.height() - 220.) / 2.).max(12.));
                         let (rect, _) =
                             empty.allocate_exact_size(Vec2::splat(72.), egui::Sense::hover());
-                        self.set_opening_target(&empty, rect);
                         empty.painter().rect_filled(rect, 20., colors.badge);
                         glyph(
                             &empty,

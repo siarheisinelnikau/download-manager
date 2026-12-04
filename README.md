@@ -17,7 +17,7 @@ Independent GPLv3-licensed implementation. No affiliation with Internet Download
 - Use one consistent application icon in the EXE, window, interface and tray, with embedded sizes from 16 to 256 pixels.
 - Choose English, Русский, Français, Deutsch, Español or Italiano in Settings. Language selection previews immediately; Save changes persists it. Queue, history, forms, tray controls, recovery and update actions are localized; raw technical diagnostics stay available.
 - Choose dark or light appearance in Settings. Dark is the default; the saved theme applies to the queue, settings, dialogs and compact popup. English is the complete fallback for older settings.
-- Independently control the branded splash screen for a visible launch or when opening from the tray. The launch preference also applies when launching the app again from a shortcut while its window is hidden. The launch splash is enabled by default, and the tray splash is off. Click, tap or press a key to skip the opening.
+- Independently control the branded splash screen for a visible launch or when opening from the tray. The launch preference also applies when launching the app again from a shortcut while its window is hidden. The launch splash is enabled by default, and the tray splash is off. The splash is a steel download badge: four parallel segments fill its ring, the arrow becomes a check mark, and an iris opens onto the queue. Click, tap or press a key to play its ending at once.
 - Check for stable GitHub releases manually or on startup, with a persistent opt-out. In-app installation verifies SHA-256 and uses the matching Windows executable or Ubuntu package.
 
 ## Use
